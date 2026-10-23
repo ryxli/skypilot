@@ -309,6 +309,15 @@ class ProvisionUnsupportedError(Exception):
     pass
 
 
+class ProvisionCancelledError(ProvisionUnsupportedError):
+    """Raised when a user cancelled the allocation outside SkyPilot.
+
+    A relaunch would rerun what the user stopped, so a managed job ends
+    instead of retrying, including while it recovers.
+    """
+    pass
+
+
 class ProvisionPolicyError(Exception):
     """A provisioning policy rejected this launch.
 
