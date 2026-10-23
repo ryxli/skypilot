@@ -14,6 +14,7 @@ import enum
 import json
 import os
 import pathlib
+import random
 import re
 import shlex
 import textwrap
@@ -57,6 +58,7 @@ from sky.utils import context_utils
 from sky.utils import controller_utils
 from sky.utils import debug_dump_helpers
 from sky.utils import infra_utils
+from sky.utils import locks
 from sky.utils import log_utils
 from sky.utils import message_utils
 from sky.utils import resources_utils
@@ -1175,6 +1177,74 @@ def update_managed_jobs_statuses(job_id: Optional[int] = None):
             override_terminal=True)
 
         scheduler.job_done(job_id, idempotent=True)
+
+
+def _terminal_job_owns_cluster(job_id: int, cluster_name: str) -> bool:
+    tasks = managed_job_state.get_managed_job_tasks(job_id)
+    return bool(
+        tasks and tasks[0]['schedule_state']
+        == managed_job_state.ManagedJobScheduleState.DONE and
+        all(t['status'].is_terminal() and t.get('pool') is None for t in tasks)
+        and any(t['job_name'] and generate_managed_job_cluster_name(
+            t['job_name'], job_id) == cluster_name for t in tasks))
+
+
+def reclaim_leaked_job_clusters() -> None:
+    """Reclaim an unchanged managed cluster after its job is done."""
+    from sky import core  # pylint: disable=import-outside-toplevel
+    candidates = []
+    for record in global_user_state.get_clusters(summary_response=True):
+        name = record['name']
+        match = re.fullmatch(r'.+-(\d+)', name)
+        if not record['is_managed'] or not record['cluster_hash'] or not match:
+            continue
+        job_id = int(match.group(1))
+        if not _terminal_job_owns_cluster(job_id, name):
+            continue
+        candidates.append((name, record['cluster_hash'], job_id))
+
+    def reclaim(candidate: Tuple[str, str, int]) -> None:
+        name, generation, job_id = candidate
+        try:
+            lock = locks.get_lock(backend_utils.cluster_status_lock_id(name))
+            with lock.acquire(blocking=False):
+                current = global_user_state.get_cluster_from_name(
+                    name, summary_response=True)
+                if (not current or not current['is_managed'] or
+                        current['cluster_hash'] != generation or
+                        not _terminal_job_owns_cluster(job_id, name)):
+                    return
+                handle = current['handle']
+                if not isinstance(
+                        handle, cloud_vm_ray_backend.CloudVmRayResourceHandle):
+                    return
+                backend = backend_utils.get_backend_from_handle(handle)
+                assert isinstance(backend,
+                                  cloud_vm_ray_backend.CloudVmRayBackend)
+                with skypilot_config.local_active_workspace_ctx(
+                        current['workspace'] or
+                        constants.SKYPILOT_DEFAULT_WORKSPACE):
+                    backend_utils.check_owner_identity(name)
+                    core._maybe_run_down_hooks(handle, backend, name)  # pylint: disable=protected-access
+                    if isinstance(
+                            lock,
+                            locks.PostgresLock) and not lock.is_session_alive():
+                        return
+                    backend.teardown_no_lock(handle,
+                                             terminate=True,
+                                             cancel_pending_requests=False)
+                logger.info('Reclaimed terminal job %s cluster %s', job_id,
+                            name)
+        except locks.LockTimeout:
+            return
+        except Exception:  # pylint: disable=broad-except
+            logger.exception('Could not reclaim terminal job %s cluster %s',
+                             job_id, name)
+
+    # Bound fan-out and avoid repeatedly selecting the same failing records.
+    batch = random.sample(candidates, min(16, len(candidates)))
+    if batch:
+        subprocess_utils.run_in_parallel(reclaim, batch, num_threads=len(batch))
 
 
 def get_job_timestamp(backend: 'backends.CloudVmRayBackend', cluster_name: str,

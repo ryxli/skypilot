@@ -15,6 +15,7 @@ import uuid
 
 import colorama
 
+from sky import clouds
 from sky import exceptions
 from sky import global_user_state
 from sky import sky_logging
@@ -28,6 +29,7 @@ from sky.skylet import job_lib
 from sky.utils import command_runner
 from sky.utils import common_utils
 from sky.utils import env_options
+from sky.utils import locks
 from sky.utils import rich_utils
 from sky.utils import status_lib
 from sky.utils import subprocess_utils
@@ -68,6 +70,15 @@ _TERMINATION_GRACE_PERIOD_SECONDS = 30
 # TERM handlers before the stop path escalates individual steps to KILL.
 _WORKLOAD_STEP_TERM_GRACE_PERIOD_SECONDS = 40
 _WORKLOAD_STEP_DRAIN_TIMEOUT_SECONDS = 120
+
+_ORPHAN_ALLOCATION_GRACE_SECONDS = 10 * 60
+_ORPHAN_ALLOCATION_LOOKBACK_DAYS = 14
+_ORPHAN_ALLOCATION_SQUEUE_TIMEOUT_SECONDS = 30
+_SLURM_ALLOCATION_EVENT_PATTERN = re.compile(
+    r'^Slurm allocation (?P<job_id>[0-9]+) on (?P<slurm_cluster>.+)$')
+_AllocationKey = Tuple[str, str, str, int, str]
+_ORPHANED_ALLOCATION_SEEN: Set[_AllocationKey] = set()
+_ORPHANED_ALLOCATION_WARNED: Set[_AllocationKey] = set()
 _WORKLOAD_KEEPER_STEP_NAMES = frozenset({
     _CONTAINER_KEEPER_STEP_NAME,
     _SKYLET_KEEPER_STEP_NAME,
@@ -896,6 +907,236 @@ def _record_allocation(cluster_name: str, slurm_cluster: str,
     except Exception as e:  # pylint: disable=broad-except
         logger.debug(f'Failed to record the Slurm allocation of '
                      f'{cluster_name}: {e}')
+
+
+def _record_claims_allocation(record: Dict[str, Any], slurm_cluster: str,
+                              job_id: str, event_is_newest: bool) -> bool:
+    """Return whether a live record still owns an allocation event."""
+    handle = record['handle']
+    if handle is None or handle.launched_resources is None:
+        return False
+    resources = handle.launched_resources
+    if (not isinstance(resources.cloud, clouds.Slurm) or
+            resources.region != slurm_cluster):
+        return False
+    cluster_info = handle.cached_cluster_info
+    head = (cluster_info.get_head_instance()
+            if cluster_info is not None else None)
+    tags = head.tags if head is not None else {}
+    if str(tags.get('job_id')) == job_id:
+        return True
+    # A launch keeps the previous allocation's cluster info in the record until
+    # its own allocation is ready, which can take as long as Slurm queues it.
+    return (record['status'] is status_lib.ClusterStatus.INIT and
+            event_is_newest)
+
+
+def _get_slurm_provider_config(record: Dict[str, Any],
+                               slurm_cluster: str) -> Optional[Dict[str, Any]]:
+    """Get a live Slurm record's provider config for its cluster."""
+    handle = record['handle']
+    if handle is None or handle.launched_resources is None:
+        return None
+    resources = handle.launched_resources
+    if (not isinstance(resources.cloud, clouds.Slurm) or
+            resources.region != slurm_cluster):
+        return None
+    config = global_user_state.get_cluster_yaml_dict(handle.cluster_yaml)
+    provider_config = config.get('provider')
+    if (not isinstance(provider_config, dict) or
+            slurm_utils.get_slurm_cluster_from_config(provider_config) !=
+            slurm_cluster):
+        return None
+    return provider_config
+
+
+def _discard_stale_orphan_allocations(
+        live_allocation_keys: Set[_AllocationKey]) -> None:
+    """Forget allocations no longer reported by squeue."""
+    _ORPHANED_ALLOCATION_SEEN.intersection_update(live_allocation_keys)
+    _ORPHANED_ALLOCATION_WARNED.intersection_update(live_allocation_keys)
+
+
+def reclaim_orphaned_allocations() -> None:
+    """Reclaim twice-observed Slurm allocations no live record owns."""
+    # pylint: disable-next=import-outside-toplevel
+    from sky.backends import backend_utils
+    records_list = global_user_state.get_clusters(summary_response=True)
+    records = {record['name']: record for record in records_list}
+    provider_configs = {}
+    for record in records_list:
+        handle = record['handle']
+        if handle is None or handle.launched_resources is None:
+            continue
+        resources = handle.launched_resources
+        if (not isinstance(resources.cloud, clouds.Slurm) or
+                resources.region in provider_configs):
+            continue
+        try:
+            provider_config = _get_slurm_provider_config(
+                record, resources.region)
+        except ValueError as e:
+            logger.warning('Failed to read Slurm provider config for '
+                           f'{record["name"]}: '
+                           f'{common_utils.format_exception(e)}')
+            continue
+        if provider_config is not None:
+            provider_configs[resources.region] = provider_config
+
+    live_jobs_by_slurm = {}
+    for slurm_cluster, provider_config in provider_configs.items():
+        try:
+            client = _make_slurm_client(provider_config)
+            command = ('SLURM_TIME_FORMAT=%s squeue -h -t PD,CF,R,S '
+                       r'-o %i\|%V\|%j')
+            rc, stdout, stderr = client.run_command(
+                command, timeout=_ORPHAN_ALLOCATION_SQUEUE_TIMEOUT_SECONDS)
+            subprocess_utils.handle_returncode(
+                rc, command, 'Failed to query Slurm allocations.', stderr)
+            live_jobs = {}
+            for line in stdout.splitlines():
+                fields = line.split('|', 2)
+                if len(fields) == 3 and fields[0].isdigit(
+                ) and fields[1].isdigit():
+                    live_jobs[fields[0]] = (int(fields[1]), fields[2])
+            live_jobs_by_slurm[slurm_cluster] = live_jobs
+        except (exceptions.CommandError, subprocess.TimeoutExpired) as e:
+            _ORPHANED_ALLOCATION_SEEN.difference_update({
+                key for key in _ORPHANED_ALLOCATION_SEEN
+                if key[0] == slurm_cluster
+            })
+            _ORPHANED_ALLOCATION_WARNED.difference_update({
+                key for key in _ORPHANED_ALLOCATION_WARNED
+                if key[0] == slurm_cluster
+            })
+            logger.warning(
+                'Failed to query Slurm allocations on '
+                f'{slurm_cluster}: {common_utils.format_exception(e)}')
+
+    now = int(time.time())
+    events = global_user_state.get_slurm_allocation_events_since(
+        now - _ORPHAN_ALLOCATION_LOOKBACK_DAYS * 24 * 60 * 60)
+    allocations = []
+    for event in events:
+        match = _SLURM_ALLOCATION_EVENT_PATTERN.fullmatch(event['reason'])
+        if match is None:
+            continue
+        slurm_cluster = match.group('slurm_cluster')
+        live = live_jobs_by_slurm.get(slurm_cluster,
+                                      {}).get(match.group('job_id'))
+        # A numeric ID can be recycled while its older event still exists.
+        if live is None or live[0] > event['transitioned_at']:
+            continue
+        allocations.append({
+            'cluster_name': event['name'],
+            'job_id': match.group('job_id'),
+            'slurm_cluster': slurm_cluster,
+            'transitioned_at': event['transitioned_at'],
+            'identity':
+                (slurm_cluster, match.group('job_id'), event['name'], *live),
+        })
+    newest_by_job: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    newest_by_name: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for allocation in allocations:
+        job_key = (allocation['slurm_cluster'], allocation['job_id'])
+        name_key = (allocation['slurm_cluster'], allocation['cluster_name'])
+        if (allocation['transitioned_at'] >= newest_by_job.get(
+                job_key, allocation)['transitioned_at']):
+            newest_by_job[job_key] = allocation
+        if (allocation['transitioned_at'], int(allocation['job_id'])) >= (
+                newest_by_name.get(name_key, allocation)['transitioned_at'],
+                int(newest_by_name.get(name_key, allocation)['job_id'])):
+            newest_by_name[name_key] = allocation
+
+    _discard_stale_orphan_allocations(
+        {a['identity'] for a in newest_by_job.values()})
+    for allocation in newest_by_job.values():
+        slurm_cluster = allocation['slurm_cluster']
+        key = allocation['identity']
+        newest = newest_by_name[(slurm_cluster, allocation['cluster_name'])]
+        record = records.get(allocation['cluster_name'])
+        # Cluster names are unique, so a record of that name on another cloud
+        # or Slurm cluster cannot own this allocation.
+        claimed = (record is not None and _record_claims_allocation(
+            record, slurm_cluster, allocation['job_id'], newest is allocation))
+        if (claimed or now - allocation['transitioned_at'] <
+                _ORPHAN_ALLOCATION_GRACE_SECONDS):
+            _ORPHANED_ALLOCATION_SEEN.discard(key)
+            _ORPHANED_ALLOCATION_WARNED.discard(key)
+            continue
+        if key not in _ORPHANED_ALLOCATION_SEEN:
+            _ORPHANED_ALLOCATION_SEEN.add(key)
+            continue
+        try:
+            yaml_path = f'{allocation["cluster_name"]}.yml'
+            cluster_yaml = global_user_state.get_cluster_yaml_dict(yaml_path)
+            if cluster_yaml.get('cluster_name') != live_jobs_by_slurm[
+                    slurm_cluster][allocation['job_id']][1]:
+                raise ValueError(
+                    'live job name does not match the allocation YAML')
+            provider_config = cluster_yaml.get('provider')
+            if (not isinstance(provider_config, dict) or
+                    slurm_utils.get_slurm_cluster_from_config(provider_config)
+                    != slurm_cluster):
+                raise ValueError('missing matching provider config')
+        except ValueError as e:
+            if key not in _ORPHANED_ALLOCATION_WARNED:
+                _ORPHANED_ALLOCATION_WARNED.add(key)
+                logger.warning('Cannot verify orphaned Slurm allocation '
+                               f'{allocation["job_id"]} on {slurm_cluster}: '
+                               'identity not verified. '
+                               f'Details: {common_utils.format_exception(e)}')
+            continue
+        try:
+            name = allocation['cluster_name']
+            lock = locks.get_lock(backend_utils.cluster_status_lock_id(name))
+            with lock.acquire(blocking=False):
+                current = global_user_state.get_cluster_from_name(
+                    name, summary_response=True)
+                # A new/replaced record or an unfinished launch can claim this
+                # allocation; don't infer ownership from a stale cached head.
+                if current is not None:
+                    if (record is None or not current.get('cluster_hash') or
+                            current['cluster_hash'] !=
+                            record.get('cluster_hash') or
+                            current['status'] == status_lib.ClusterStatus.INIT):
+                        continue
+                    h = current['handle']
+                    if (not h or not h.cached_cluster_info or
+                            not h.launched_resources or not isinstance(
+                                h.launched_resources.cloud, clouds.Slurm) or
+                            h.launched_resources.region != slurm_cluster):
+                        continue
+                    head = h.cached_cluster_info.get_head_instance()
+                    if not head or not head.tags.get('job_id') or str(
+                            head.tags['job_id']) == allocation['job_id']:
+                        continue
+                elif record is not None:
+                    continue
+                # The name-keyed YAML may also have changed since discovery.
+                if global_user_state.get_cluster_yaml_dict(
+                        yaml_path) != cluster_yaml:
+                    continue
+                if isinstance(
+                        lock,
+                        locks.PostgresLock) and not lock.is_session_alive():
+                    continue
+                submitted, job_name = live_jobs_by_slurm[slurm_cluster][
+                    allocation['job_id']]
+                if _make_slurm_client(
+                        provider_config).cancel_verified_allocation(
+                            allocation['job_id'], submitted, job_name,
+                            _ORPHAN_ALLOCATION_SQUEUE_TIMEOUT_SECONDS):
+                    _ORPHANED_ALLOCATION_SEEN.discard(key)
+                    logger.info(
+                        'Cancellation requested: allocation %s on %s for %s',
+                        allocation['job_id'], slurm_cluster, name)
+        except locks.LockTimeout:
+            continue
+        except (ValueError, exceptions.CommandError,
+                subprocess.TimeoutExpired) as e:
+            logger.warning('Could not reclaim Slurm allocation %s: %s',
+                           allocation['job_id'], e)
 
 
 def _record_nodes_allocated(cluster_name: str, slurm_cluster: str,
