@@ -189,6 +189,28 @@ class TestRunCommand:
         assert mock_run.call_args.kwargs['timeout'] == 9
 
 
+@pytest.mark.parametrize('row,expected', [('17269|42|train|alice', True),
+                                          ('17269|43|train|alice', False),
+                                          ('17269|42|train|bob', False),
+                                          ('17269|42|other|alice', False),
+                                          ('', False)])
+def test_cancel_verified_allocation(row, expected):
+    client = slurm.SlurmClient(ssh_host='login',
+                               ssh_port=22,
+                               ssh_user='svc',
+                               slurm_user='alice')
+    with mock.patch.object(client,
+                           '_run_slurm_cmd',
+                           side_effect=[(0, row, ''), (0, '', '')]) as run:
+        assert client.cancel_verified_allocation('17269', 42, 'train',
+                                                 30) == expected
+    assert run.call_count == 1 + int(expected)
+    if expected:
+        assert run.call_args.args[0] == [
+            'scancel', '--ctld', '--user', 'alice', '--name', 'train', '17269'
+        ]
+
+
 class TestJobSteps:
     """Tests for querying and signalling Slurm job steps."""
 

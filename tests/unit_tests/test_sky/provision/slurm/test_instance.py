@@ -1904,6 +1904,334 @@ class TestPendingCallback:
         ]
 
 
+class TestCancelOrphanedAllocations:  # pylint: disable=protected-access
+    """Reconcile allocation events with live Slurm state."""
+
+    @pytest.fixture(autouse=True)
+    def _clear_seen(self):
+        instance._ORPHANED_ALLOCATION_SEEN.clear()
+        instance._ORPHANED_ALLOCATION_WARNED.clear()
+        yield
+        instance._ORPHANED_ALLOCATION_SEEN.clear()
+        instance._ORPHANED_ALLOCATION_WARNED.clear()
+
+    @pytest.fixture(autouse=True)
+    def _fresh_record(self, monkeypatch):
+        monkeypatch.setattr(instance.global_user_state, 'get_cluster_from_name',
+                            lambda *a, **kw: None)
+
+    @staticmethod
+    def _event(job_id='17269', cluster_name=_CLUSTER):
+        return {
+            'name': cluster_name,
+            'reason': f'Slurm allocation {job_id} on ccw2',
+            'transitioned_at': int(instance.time.time()) - 601,
+        }
+
+    @staticmethod
+    def _record(job_id=None, init=False):
+        handle = mock.MagicMock()
+        handle.launched_resources.cloud = instance.clouds.Slurm()
+        handle.launched_resources.region = 'ccw2'
+        if job_id is None:
+            handle.cached_cluster_info = None
+        else:
+            head = mock.MagicMock()
+            head.tags = {'job_id': job_id}
+            handle.cached_cluster_info.get_head_instance.return_value = head
+        return {
+            'handle': handle,
+            'status': (instance.status_lib.ClusterStatus.INIT
+                       if init else instance.status_lib.ClusterStatus.UP),
+        }
+
+    @staticmethod
+    def _source_records(record=None):
+        if record is None:
+            record = TestCancelOrphanedAllocations._record('source')
+            return [{'name': 'source', **record}]
+        return [{'name': _CLUSTER, **record}]
+
+    @staticmethod
+    def _provider_config():
+        return {
+            'cluster': 'ccw2',
+            'ssh': {
+                'hostname': 'login',
+                'port': 22,
+                'user': 'alice',
+            },
+            'slurm_user': 'alice',
+        }
+
+    @pytest.mark.parametrize('row,owned', [
+        ('17269|1|test-cluster', True),
+        ('17269|1|unrelated-job', False),
+        ('17269|9999999999|test-cluster', False),
+        ('17269|N/A|test-cluster', False),
+    ])
+    def test_missing_record_requires_matching_live_allocation(
+            self, row, owned, caplog):
+        event = self._event()
+        client = mock.MagicMock()
+        client.run_command.side_effect = [
+            (0, row + '\n', ''),
+            (0, row + '\n', ''),
+        ]
+        provider_config = self._provider_config()
+        with mock.patch.object(
+                instance.global_user_state,
+                'get_clusters',
+                return_value=self._source_records()), mock.patch.object(
+                    instance.global_user_state,
+                    'get_slurm_allocation_events_since',
+                    return_value=[event]), mock.patch.object(
+                        instance.global_user_state,
+                        'get_cluster_yaml_dict',
+                        return_value={
+                            'cluster_name': _CLUSTER,
+                            'provider': provider_config
+                        }), mock.patch.object(
+                            instance,
+                            '_get_slurm_provider_config',
+                            return_value=provider_config), mock.patch.object(
+                                instance,
+                                '_make_slurm_client',
+                                return_value=client):
+            instance.reclaim_orphaned_allocations()
+            instance.reclaim_orphaned_allocations()
+        assert client.run_command.call_count == 2
+        assert client.cancel_verified_allocation.called == owned
+
+    def test_current_allocation_is_never_cancelled(self):
+        event = self._event()
+        record = self._record('17269')
+        client = mock.MagicMock()
+        client.run_command.return_value = (0, '17269|1|test-cluster\n', '')
+        provider_config = self._provider_config()
+        with mock.patch.object(
+                instance.global_user_state,
+                'get_clusters',
+                return_value=self._source_records(record)), mock.patch.object(
+                    instance.global_user_state,
+                    'get_slurm_allocation_events_since',
+                    return_value=[event]), mock.patch.object(
+                        instance,
+                        '_get_slurm_provider_config',
+                        return_value=provider_config), mock.patch.object(
+                            instance, '_make_slurm_client',
+                            return_value=client):
+            instance.reclaim_orphaned_allocations()
+            instance.reclaim_orphaned_allocations()
+        client.cancel_verified_allocation.assert_not_called()
+
+    @pytest.mark.parametrize('new_id,expected', [(None, False),
+                                                 ('17269', False),
+                                                 ('17270', True)])
+    def test_recheck_under_lock_before_reclaim(self, monkeypatch, new_id,
+                                               expected):
+        event = self._event()
+        record = dict(self._record('17270'), cluster_hash='original')
+        fresh = dict(self._record(new_id),
+                     cluster_hash='original') if new_id else None
+        monkeypatch.setattr(instance.global_user_state, 'get_cluster_from_name',
+                            lambda *a, **kw: fresh)
+        client = mock.MagicMock()
+        client.run_command.side_effect = [
+            (0, '17269|1|test-cluster\n', ''),
+            (0, '17269|1|test-cluster\n', ''),
+        ]
+        provider_config = self._provider_config()
+        with mock.patch.object(
+                instance.global_user_state,
+                'get_clusters',
+                return_value=self._source_records(record)), mock.patch.object(
+                    instance.global_user_state,
+                    'get_slurm_allocation_events_since',
+                    return_value=[event]), mock.patch.object(
+                        instance.global_user_state,
+                        'get_cluster_yaml_dict',
+                        return_value={
+                            'cluster_name': _CLUSTER,
+                            'provider': provider_config
+                        }), mock.patch.object(
+                            instance,
+                            '_get_slurm_provider_config',
+                            return_value=provider_config), mock.patch.object(
+                                instance,
+                                '_make_slurm_client',
+                                return_value=client):
+            instance.reclaim_orphaned_allocations()
+            instance.reclaim_orphaned_allocations()
+        assert client.cancel_verified_allocation.called == expected
+
+    # None: a first launch. 17260: a relaunch, whose record keeps the previous
+    # allocation's cluster info until the new one is ready.
+    @pytest.mark.parametrize('previous_job_id', [None, '17260'])
+    def test_init_record_claims_its_newest_pending_allocation(
+            self, previous_job_id):
+        event = self._event()
+        record = self._record(previous_job_id, init=True)
+        client = mock.MagicMock()
+        client.run_command.return_value = (0, '17269|1|test-cluster\n', '')
+        provider_config = self._provider_config()
+        with mock.patch.object(
+                instance.global_user_state,
+                'get_clusters',
+                return_value=self._source_records(record)), mock.patch.object(
+                    instance.global_user_state,
+                    'get_slurm_allocation_events_since',
+                    return_value=[event]), mock.patch.object(
+                        instance,
+                        '_get_slurm_provider_config',
+                        return_value=provider_config), mock.patch.object(
+                            instance, '_make_slurm_client',
+                            return_value=client):
+            instance.reclaim_orphaned_allocations()
+            instance.reclaim_orphaned_allocations()
+        client.cancel_verified_allocation.assert_not_called()
+
+    def test_squeue_failure_cancels_nothing(self):
+        event = self._event()
+        client = mock.MagicMock()
+        client.run_command.return_value = (1, '', 'squeue down')
+        provider_config = self._provider_config()
+        with mock.patch.object(
+                instance.global_user_state,
+                'get_clusters',
+                return_value=self._source_records()), mock.patch.object(
+                    instance.global_user_state,
+                    'get_slurm_allocation_events_since',
+                    return_value=[event]), mock.patch.object(
+                        instance,
+                        '_get_slurm_provider_config',
+                        return_value=provider_config), mock.patch.object(
+                            instance, '_make_slurm_client',
+                            return_value=client):
+            instance.reclaim_orphaned_allocations()
+            instance.reclaim_orphaned_allocations()
+        client.cancel_verified_allocation.assert_not_called()
+
+    def test_db_failure_propagates_to_event_boundary(self):
+        with mock.patch.object(instance.global_user_state,
+                               'get_clusters',
+                               side_effect=RuntimeError('db down')):
+            with pytest.raises(RuntimeError, match='db down'):
+                instance.reclaim_orphaned_allocations()
+
+    def test_within_grace_is_not_cancelled_on_repeated_passes(self):
+        event = self._event()
+        event['transitioned_at'] = int(instance.time.time()) - 599
+        client = mock.MagicMock()
+        client.run_command.return_value = (0, '17269|1|test-cluster\n', '')
+        provider_config = self._provider_config()
+        with mock.patch.object(
+                instance.global_user_state,
+                'get_clusters',
+                return_value=self._source_records()), mock.patch.object(
+                    instance.global_user_state,
+                    'get_slurm_allocation_events_since',
+                    return_value=[event]), mock.patch.object(
+                        instance.global_user_state,
+                        'get_cluster_yaml_dict') as get_yaml, mock.patch.object(
+                            instance,
+                            '_get_slurm_provider_config',
+                            return_value=provider_config), mock.patch.object(
+                                instance,
+                                '_make_slurm_client',
+                                return_value=client):
+            instance.reclaim_orphaned_allocations()
+            instance.reclaim_orphaned_allocations()
+        get_yaml.assert_not_called()
+        client.cancel_verified_allocation.assert_not_called()
+
+    def test_missing_yaml_warns_once_without_cancelling(self, caplog):
+        event = self._event()
+        client = mock.MagicMock()
+        client.run_command.return_value = (0, '17269|1|test-cluster\n', '')
+        provider_config = self._provider_config()
+        with mock.patch.object(
+                instance.global_user_state,
+                'get_clusters',
+                return_value=self._source_records()), mock.patch.object(
+                    instance.global_user_state,
+                    'get_slurm_allocation_events_since',
+                    return_value=[event]), mock.patch.object(
+                        instance.global_user_state,
+                        'get_cluster_yaml_dict',
+                        side_effect=ValueError('missing yaml')
+                    ), mock.patch.object(
+                        instance,
+                        '_get_slurm_provider_config',
+                        return_value=provider_config), mock.patch.object(
+                            instance, '_make_slurm_client',
+                            return_value=client):
+            instance.reclaim_orphaned_allocations()
+            instance.reclaim_orphaned_allocations()
+            instance.reclaim_orphaned_allocations()
+        warnings = [
+            record for record in caplog.records
+            if 'Cannot verify orphaned Slurm allocation' in record.message
+        ]
+        assert len(warnings) == 1
+        client.cancel_verified_allocation.assert_not_called()
+
+    def test_an_event_on_an_unqueried_slurm_cluster_is_ignored(self):
+        other_cluster_event = self._event()
+        other_cluster_event['reason'] = 'Slurm allocation 17269 on ccw3'
+        client = mock.MagicMock()
+        client.run_command.return_value = (0, '17269|1|test-cluster\n', '')
+        with mock.patch.object(
+                instance.global_user_state,
+                'get_clusters',
+                return_value=self._source_records()), mock.patch.object(
+                    instance.global_user_state,
+                    'get_slurm_allocation_events_since',
+                    return_value=[other_cluster_event]), mock.patch.object(
+                        instance.global_user_state,
+                        'get_cluster_yaml_dict',
+                        return_value={'provider': self._provider_config()
+                                     }), mock.patch.object(instance,
+                                                           '_make_slurm_client',
+                                                           return_value=client):
+            instance.reclaim_orphaned_allocations()
+            instance.reclaim_orphaned_allocations()
+        client.cancel_verified_allocation.assert_not_called()
+
+    def test_a_same_named_record_of_another_cloud_does_not_own_it(self):
+        non_slurm_event = self._event()
+        source_record = self._record('source')
+        non_slurm_record = self._record()
+        non_slurm_record['handle'].launched_resources.cloud = mock.MagicMock()
+        client = mock.MagicMock()
+        client.run_command.return_value = (0, '17269|1|test-cluster\n', '')
+        provider_config = self._provider_config()
+        with mock.patch.object(
+                instance.global_user_state,
+                'get_clusters',
+                return_value=[{
+                    'name': 'source',
+                    **source_record
+                }, {
+                    'name': _CLUSTER,
+                    **non_slurm_record
+                }]), mock.patch.object(
+                    instance.global_user_state,
+                    'get_slurm_allocation_events_since',
+                    return_value=[non_slurm_event]), mock.patch.object(
+                        instance.global_user_state,
+                        'get_cluster_yaml_dict',
+                        return_value={
+                            'cluster_name': _CLUSTER,
+                            'provider': provider_config
+                        }), mock.patch.object(instance,
+                                              '_make_slurm_client',
+                                              return_value=client):
+            instance.reclaim_orphaned_allocations()
+            instance.reclaim_orphaned_allocations()
+        client.cancel_verified_allocation.assert_not_called()
+
+
 class TestRecordAllocation:
     """Which Slurm allocation backs a cluster, persisted as an event.
 
@@ -2575,4 +2903,4 @@ def test_readiness_callback_can_pause_without_teardown(monkeypatch, ready):
         assert caught.value is pause
         on_wait.assert_called_once_with('123')
     runner.run.assert_not_called()
-    client.cancel_job.assert_not_called()
+    client.cancel_verified_allocation.assert_not_called()

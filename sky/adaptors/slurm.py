@@ -587,6 +587,29 @@ class SlurmClient:
                                            stream_logs=False)
         logger.debug(f'Successfully cancelled job {job_name}: {stdout}')
 
+    def cancel_verified_allocation(self, job_id: str, submitted: int, name: str,
+                                   timeout: int) -> bool:
+        """Recheck the scheduler tuple and cancel only that owner's named ID."""
+        owner = self.slurm_user or self.ssh_user
+        if not owner or not job_id.isdecimal() or not name:
+            return False
+        rc, stdout, stderr = self._run_slurm_cmd([
+            'env', 'SLURM_TIME_FORMAT=%s', 'squeue', '-h', '-j', job_id, '-o',
+            '%i|%V|%j|%u'
+        ],
+                                                 timeout=timeout)
+        if rc or stdout.strip() != f'{job_id}|{submitted}|{name}|{owner}':
+            return False
+        cmd = ['scancel', '--ctld', '--user', owner, '--name', name, job_id]
+        rc, stdout, stderr = self._run_slurm_cmd(cmd, timeout=timeout)
+        subprocess_utils.handle_returncode(
+            rc,
+            shlex.join(cmd),
+            'Could not cancel orphan allocation.',
+            stderr=stdout + stderr,
+            stream_logs=False)
+        return True
+
     def list_job_steps(self, job_id: str) -> List[JobStepInfo]:
         """Lists the active steps in a Slurm job allocation."""
         cmd = ['scontrol', '-o', 'show', 'step', job_id]

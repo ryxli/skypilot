@@ -4913,9 +4913,8 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             else:
                 raise
         lock_id = backend_utils.cluster_status_lock_id(cluster_name)
-        lock = locks.get_lock(lock_id, timeout=1)
-        # Retry in case new cluster operation comes in and holds the lock
-        # right after the lock is removed.
+        lock = locks.get_lock(lock_id, timeout=30)
+        # Give a cancelled launch time to release its lock before retrying.
         n_attempts = 2
         while True:
             n_attempts -= 1
@@ -4936,9 +4935,8 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                     'Failed to kill other launch requests for the '
                     f'cluster {handle.cluster_name}: '
                     f'{common_utils.format_exception(e, use_bracket=True)}')
-            # In case other running cluster operations are still holding the
-            # lock.
-            lock.force_unlock()
+            # Kill/cancel the conflicting request above, but wait for its
+            # lifecycle lock. Stealing it permits two generation writers.
             try:
                 with lock:
                     self.teardown_no_lock(
@@ -4952,8 +4950,6 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                         # `purge` should bypass such ID mismatch errors.
                         refresh_cluster_status=(
                             not is_identity_mismatch_and_purge))
-                if terminate:
-                    lock.force_unlock()
                 break
             except locks.LockTimeout as e:
                 logger.debug(f'Failed to acquire lock for {cluster_name}, '
@@ -5664,7 +5660,8 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                          purge: bool = False,
                          post_teardown_cleanup: bool = True,
                          refresh_cluster_status: bool = True,
-                         remove_from_db: bool = True) -> None:
+                         remove_from_db: bool = True,
+                         cancel_pending_requests: bool = True) -> None:
         """Teardown the cluster without acquiring the cluster status lock.
 
         NOTE: This method should not be called without holding the cluster
@@ -5695,8 +5692,9 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             # TODO(zhwu): we should get rid of this when it is being called
             # internally without involving an API server, e.g., when a
             # controller is trying to terminate a cluster.
-            requests_lib.kill_cluster_requests(handle.cluster_name,
-                                               exclude_request_to_kill)
+            if cancel_pending_requests:
+                requests_lib.kill_cluster_requests(handle.cluster_name,
+                                                   exclude_request_to_kill)
         except Exception as e:  # pylint: disable=broad-except
             # We allow the failure to kill other launch requests, because
             # it is not critical to the cluster teardown.
