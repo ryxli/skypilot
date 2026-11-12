@@ -109,6 +109,22 @@ def exists(job_id: int) -> bool:
     return os.path.exists(_signal_path(job_id))
 
 
+def read(job_id: int) -> Optional[str]:
+    """Keep the signal visible until the controller commits CANCELLING."""
+    path = _signal_path(job_id)
+    try:
+        with open(path, encoding='utf-8') as stream:
+            # During rolling upgrades older writers fill the file in place.
+            with filelock.FileLock(path + _LEGACY_LOCK_SUFFIX):
+                return stream.read().strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError) as error:
+        # An unreadable signal is still a request to cancel.
+        logger.warning(f'Could not read cancel signal for {job_id}: {error}')
+        return ''
+
+
 def take(job_id: int) -> Optional[str]:
     """Takes the cancel signal of a job away and returns its content.
 
