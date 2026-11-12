@@ -96,6 +96,36 @@ def _uv_calls(home: pathlib.Path):
     return log.read_text().splitlines() if log.exists() else []
 
 
+@pytest.mark.parametrize('exit_code', [0, 9])
+def test_stale_runtime_rebuild_only_publishes_a_working_env(
+        fake_home, tmp_path, exit_code):
+    runtime = tmp_path / 'node runtime'
+    unrelated = tmp_path / 'node'
+    unrelated.touch()
+    venv = runtime / constants.SKY_REMOTE_PYTHON_ENV_NAME
+    (venv / 'bin').mkdir(parents=True)
+    (venv / 'bin/python').symlink_to(tmp_path / 'removed-interpreter')
+    (runtime / '.sky').mkdir()
+    uv = fake_home / '.local/bin/uv'
+    uv.write_text('#!/bin/sh\n[ "$1" = -V ] && exit 0\n'
+                  f'[ {exit_code} = 0 ] || exit {exit_code}\n'
+                  'mkdir -p "$3/bin" && ln -s /bin/sh "$3/bin/python"\n')
+    result = subprocess.run(
+        [_bash(), '-c', constants.UV_INSTALLATION_COMMANDS],
+        cwd=tmp_path,
+        env={
+            **_env(fake_home), 'SKY_RUNTIME_DIR': str(runtime)
+        },
+        check=False)
+    assert unrelated.exists()
+    assert result.returncode == exit_code
+    pointer = runtime / '.sky/python_path'
+    if exit_code:
+        assert not pointer.exists()
+    else:
+        assert pathlib.Path(pointer.read_text().strip()).samefile('/bin/sh')
+
+
 def _env_dir(home: pathlib.Path) -> pathlib.Path:
     return home / 'sky-user-env'
 
