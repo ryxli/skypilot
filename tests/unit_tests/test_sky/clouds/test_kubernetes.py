@@ -1329,6 +1329,73 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
     @patch('sky.provision.kubernetes.network_utils.get_port_mode')
     @patch('sky.catalog.get_image_id_from_tag')
     @patch('sky.clouds.kubernetes.Kubernetes._detect_network_type')
+    def test_nvidia_visible_devices_void_for_cpu_only(
+            self, mock_detect_network_type, mock_get_image, mock_get_port_mode,
+            mock_get_workspace_cloud, mock_get_cloud_config_value,
+            mock_is_exec_auth, mock_get_accelerator_label_keys,
+            mock_get_namespace, mock_get_current_context, mock_get_k8s_nodes,
+            mock_get_label_key_values):
+        """CPU-only pods get NVIDIA_VISIBLE_DEVICES=void so a CDI default
+        runtime cannot inject GPU devices or driver capabilities. GPU pods
+        must not get the variable."""
+        mock_detect_network_type.return_value = (
+            kubernetes_utils.KubernetesHighPerformanceNetworkType.NONE, None)
+        mock_get_current_context.return_value = 'my-k8s-cluster'
+        mock_get_namespace.return_value = 'default'
+        mock_get_accelerator_label_keys.return_value = []
+        mock_get_workspace_cloud.return_value.get.return_value = None
+        mock_is_exec_auth.return_value = (False, None)
+        mock_get_cloud_config_value.side_effect = (
+            lambda cloud, keys, region, default_value=None, override_configs=
+            None: {
+                ('kubernetes', 'remote_identity'): 'SERVICE_ACCOUNT',
+                ('kubernetes', 'provision_timeout'): 10,
+            }.get((cloud,) + keys, default_value))
+        mock_port_mode = mock.MagicMock()
+        mock_port_mode.value = 'portforward'
+        mock_get_port_mode.return_value = mock_port_mode
+        mock_get_image.return_value = 'test-image:latest'
+        mock_get_label_key_values.return_value = ('skypilot.co/accelerator',
+                                                  ['a100'], None, None)
+
+        k8s_cloud = kubernetes.Kubernetes()
+
+        def make_deploy_vars():
+            return k8s_cloud.make_deploy_resources_variables(
+                resources=self.resources,
+                cluster_name=resources_utils.ClusterName(
+                    display_name=self.cluster_name,
+                    name_on_cloud=self.cluster_name),
+                region=self.region,
+                zones=None,
+                num_nodes=1,
+                dryrun=False)
+
+        self.resources.instance_type = '2CPU--4GB'
+        self.resources.accelerators = None
+        cpu_vars = make_deploy_vars()
+        self.assertEqual(cpu_vars['k8s_env_vars']['NVIDIA_VISIBLE_DEVICES'],
+                         'void')
+
+        self.resources.instance_type = '8CPU--32GB--A100:1'
+        self.resources.accelerators = {'A100': 1}
+        with patch('sky.provision.kubernetes.utils.get_gpu_resource_key',
+                   return_value='nvidia.com/gpu'):
+            gpu_vars = make_deploy_vars()
+        self.assertNotIn('NVIDIA_VISIBLE_DEVICES', gpu_vars['k8s_env_vars'])
+
+    @patch('sky.provision.kubernetes.utils.get_accelerator_label_key_values')
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    @patch('sky.provision.kubernetes.utils.get_current_kube_config_context_name'
+          )
+    @patch('sky.provision.kubernetes.utils.get_kube_config_context_namespace')
+    @patch('sky.provision.kubernetes.utils.get_accelerator_label_keys')
+    @patch('sky.provision.kubernetes.utils.is_kubeconfig_exec_auth')
+    @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.skypilot_config.get_workspace_cloud')
+    @patch('sky.provision.kubernetes.network_utils.get_port_mode')
+    @patch('sky.catalog.get_image_id_from_tag')
+    @patch('sky.clouds.kubernetes.Kubernetes._detect_network_type')
     def test_gke_tpu_multi_host_slice_pods(
             self, mock_detect_network_type, mock_get_image, mock_get_port_mode,
             mock_get_workspace_cloud, mock_get_cloud_config_value,
@@ -4066,6 +4133,92 @@ class TestKubernetesDetectNetworkType(unittest.TestCase):
             result,
             (kubernetes_utils.KubernetesHighPerformanceNetworkType.NONE, None))
 
+    def _detect_shared_rdma_device(self, mock_get_nodes, nodes):
+        """Detect on nodes given as (labels, allocatable) pairs."""
+        mock_nodes = []
+        for labels, allocatable in nodes:
+            mock_node = self._create_mock_node(labels)
+            mock_node.status.allocatable = allocatable
+            mock_nodes.append(mock_node)
+        mock_get_nodes.return_value = mock_nodes
+        return kubernetes.Kubernetes._detect_network_type(
+            context='test-context',
+            network_tier=resources_utils.NetworkTier.BEST,
+            k8s_resource_key='nvidia.com/gpu')
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_shared_rdma_device_is_detected_from_the_advertised_resource(
+            self, mock_get_nodes):
+        """No vendor label: the plugin's resource on a GPU node is the signal."""
+        result = self._detect_shared_rdma_device(mock_get_nodes, [({
+            'feature.node.kubernetes.io/rdma.available': 'true'
+        }, {
+            'nvidia.com/gpu': '8',
+            'rdma/rdma_shared_device_ib': '63'
+        })])
+
+        self.assertEqual(result, (
+            kubernetes_utils.KubernetesHighPerformanceNetworkType.
+            RDMA_SHARED_DEVICE,
+            {
+                'rdma_resource': 'rdma/rdma_shared_device_ib'
+            },
+        ))
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_shared_rdma_device_is_read_off_gpu_nodes_only(
+            self, mock_get_nodes):
+        """A storage fabric on CPU nodes is not the training fabric."""
+        result = self._detect_shared_rdma_device(mock_get_nodes, [({}, {
+            'rdma/rdma_shared_device_eth': '63'
+        }), ({}, {
+            'nvidia.com/gpu': '8',
+            'rdma/rdma_shared_device_ib': '63'
+        })])
+
+        self.assertEqual(result[1],
+                         {'rdma_resource': 'rdma/rdma_shared_device_ib'})
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_several_shared_rdma_devices_are_not_guessed(self, mock_get_nodes):
+        result = self._detect_shared_rdma_device(mock_get_nodes, [({}, {
+            'nvidia.com/gpu': '8',
+            'rdma/rdma_shared_device_ib': '63',
+            'rdma/rdma_shared_device_eth': '63'
+        })])
+
+        self.assertEqual(
+            result,
+            (kubernetes_utils.KubernetesHighPerformanceNetworkType.NONE, None))
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_a_shared_rdma_device_with_nothing_to_hand_out_is_not_detected(
+            self, mock_get_nodes):
+        result = self._detect_shared_rdma_device(mock_get_nodes, [({}, {
+            'nvidia.com/gpu': '8',
+            'rdma/rdma_shared_device_ib': '0'
+        })])
+
+        self.assertEqual(
+            result,
+            (kubernetes_utils.KubernetesHighPerformanceNetworkType.NONE, None))
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_a_vendor_fabric_wins_over_a_shared_rdma_device(
+            self, mock_get_nodes):
+        """CoreWeave also advertises an rdma/ resource; its label decides."""
+        result = self._detect_shared_rdma_device(mock_get_nodes, [({
+            'ib.coreweave.cloud/speed': '100G'
+        }, {
+            'nvidia.com/gpu': '8',
+            'rdma/ib': '1'
+        })])
+
+        self.assertEqual(
+            result,
+            (kubernetes_utils.KubernetesHighPerformanceNetworkType.COREWEAVE,
+             None))
+
     @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
     def test_gke_a3_highgpu_detection(self, mock_get_nodes):
         """Test detection of GKE A3 highgpu instance type."""
@@ -5526,6 +5679,7 @@ class TestKubernetesRdmaMode(unittest.TestCase):
                      pod_config=None,
                      node_alloc=None,
                      network_type=None,
+                     network_metadata=None,
                      nodes=None,
                      accelerators=_UNSET):
         if accelerators is _UNSET:
@@ -5607,7 +5761,8 @@ class TestKubernetesRdmaMode(unittest.TestCase):
              patch('sky.catalog.get_image_id_from_tag',
                    return_value='img:latest'), \
              patch('sky.clouds.kubernetes.Kubernetes._detect_network_type',
-                   return_value=(network_type or N.OCI_ROCE, None)), \
+                   return_value=(network_type or N.OCI_ROCE,
+                                 network_metadata)), \
              patch('sky.provision.kubernetes.oci_nccl._read_configmap',
                    return_value=None) as self.mock_read_cm:
             mock_ws.return_value.get.return_value = None
@@ -5828,6 +5983,45 @@ class TestKubernetesRdmaMode(unittest.TestCase):
         self.assertIsNone(deploy_vars['k8s_rdma_nic_resource'])
         self.assertIsNone(deploy_vars['k8s_rdma_networks'])
         self.assertFalse(deploy_vars['k8s_rdma_host_device_access'])
+
+    def _shared_rdma_device_vars(self, **kwargs):
+        from sky.provision.kubernetes.utils import (
+            KubernetesHighPerformanceNetworkType as N)
+        return self._deploy_vars(
+            network_type=N.RDMA_SHARED_DEVICE,
+            network_metadata={'rdma_resource': 'rdma/rdma_shared_device_ib'},
+            node_alloc={
+                'nvidia.com/gpu': '4',
+                'rdma/rdma_shared_device_ib': '63',
+            },
+            **kwargs)
+
+    def test_shared_rdma_device_runs_on_the_host_network_with_one_device(self):
+        deploy_vars = self._shared_rdma_device_vars()
+        self.assertTrue(deploy_vars['k8s_host_network'])
+        self.assertEqual(deploy_vars['k8s_rdma_nic_resource'],
+                         'rdma/rdma_shared_device_ib')
+        # One unit exposes every device: not one per GPU.
+        self.assertEqual(deploy_vars['k8s_rdma_nic_count'], 1)
+        self.assertTrue(deploy_vars['k8s_ipc_lock_capability'])
+        # The plugin injects the devices; no privileged hostPath.
+        self.assertFalse(deploy_vars['k8s_rdma_host_device_access'])
+        self.assertIsNone(deploy_vars['k8s_rdma_networks'])
+
+    def test_shared_rdma_device_is_not_requested_for_a_cpu_only_task(self):
+        deploy_vars = self._shared_rdma_device_vars(accelerators=None)
+        self.assertFalse(deploy_vars['k8s_host_network'])
+        self.assertIsNone(deploy_vars['k8s_rdma_nic_resource'])
+
+    def test_shared_rdma_device_pod_config_can_keep_the_pod_network(self):
+        """An InfiniBand cluster needs the device but not the host network."""
+        deploy_vars = self._shared_rdma_device_vars(
+            pod_config={'spec': {
+                'hostNetwork': False
+            }})
+        self.assertFalse(deploy_vars['k8s_host_network'])
+        self.assertEqual(deploy_vars['k8s_rdma_nic_resource'],
+                         'rdma/rdma_shared_device_ib')
 
     def test_nic_count_scales_with_partial_gpu_request(self):
         # A dual-port shape: 8 VFs across 8 GPUs, asking for 4 -> 4.

@@ -59,6 +59,9 @@ logger = sky_logging.init_logger(__name__)
 _SKYPILOT_SYSTEM_NAMESPACE = 'skypilot-system'
 
 AWS_EFA_RESOURCE_KEY = 'vpc.amazonaws.com/efa'
+# Default resourcePrefix of k8s-rdma-shared-dev-plugin; the name after it is
+# chosen by whoever configured the plugin.
+SHARED_RDMA_DEVICE_RESOURCE_PREFIX = 'rdma/'
 
 # InfiniBand resources a Together AI node can advertise, depending on which
 # NVIDIA network-operator device plugin the cluster runs:
@@ -1418,17 +1421,13 @@ class Kubernetes(clouds.Cloud):
                 k8s_resource_key = kubernetes_utils.get_gpu_resource_key(
                     context)
         else:
-            # If no GPUs are requested, we set NVIDIA_VISIBLE_DEVICES=none to
-            # maintain GPU isolation. This is to override the default behavior
-            # of Nvidia device plugin which would expose all GPUs to the pod
-            # when no GPUs are requested.
-            # Note that NVIDIA_VISIBLE_DEVICES is different from
-            # CUDA_VISIBLE_DEVICES - the latter is used to control which GPUs
-            # are visible to the application and is set inside the pod, while
-            # the former is used to control which GPUs are visible to the pod
-            # through the nvidia runtime.
+            # CPU-only pods must not get GPU devices or driver capabilities,
+            # even on a CDI default runtime. 'none' can still fail CDI device
+            # resolution and enables driver capabilities; 'void' is runc-like.
+            # NVIDIA_VISIBLE_DEVICES is not CUDA_VISIBLE_DEVICES: the latter
+            # is set inside the pod, the former controls the pod's GPU access.
             # See: https://github.com/NVIDIA/k8s-device-plugin/issues/61
-            k8s_env_vars['NVIDIA_VISIBLE_DEVICES'] = 'none'
+            k8s_env_vars['NVIDIA_VISIBLE_DEVICES'] = 'void'
             avoid_label_keys = kubernetes_utils.get_accelerator_label_keys(
                 context)
             if len(avoid_label_keys) == 0:
@@ -1545,6 +1544,11 @@ class Kubernetes(clouds.Cloud):
         # to change with the delivery model.
         rdma_mode = self._resolve_rdma_mode(context, oci_roce_enabled)
         sriov_mode = (rdma_mode == kubernetes_enums.KubernetesRdmaMode.SRIOV)
+        # A CPU-only task has no use for the fabric, so it stays an ordinary
+        # pod on the pod network.
+        shared_rdma_device = bool(acc_count) and (
+            network_type
+            == KubernetesHighPerformanceNetworkType.RDMA_SHARED_DEVICE)
 
         k8s_efa_count = None
         if network_type == KubernetesHighPerformanceNetworkType.AWS_EFA:
@@ -1783,7 +1787,10 @@ class Kubernetes(clouds.Cloud):
         elif sriov_mode:
             k8s_host_network = False
         else:
-            k8s_host_network = oci_roce_enabled
+            # The shared device plugin injects the devices but no network
+            # interface, and a RoCE queue pair needs the NIC behind its GID in
+            # the pod's network namespace.
+            k8s_host_network = oci_roce_enabled or shared_rdma_device
 
         # Reaching the RDMA devices through a /dev/infiniband hostPath needs a
         # privileged container, and is only how the bare-metal model works. An
@@ -1861,6 +1868,12 @@ class Kubernetes(clouds.Cloud):
             # One attachment per VF, matching the resource count.
             k8s_rdma_networks = ','.join([k8s_rdma_networks] *
                                          k8s_rdma_nic_count)
+        if shared_rdma_device:
+            assert metadata is not None, network_type
+            k8s_rdma_nic_resource = metadata['rdma_resource']
+            # One unit exposes every RDMA device on the node, so it does not
+            # scale with the GPUs requested.
+            k8s_rdma_nic_count = 1
 
         if k8s_host_network:
             # The port values themselves are written into the pod spec per pod
@@ -2856,6 +2869,30 @@ class Kubernetes(clouds.Cloud):
                         return (KubernetesHighPerformanceNetworkType.GCP_TCPX, {
                             'instance_type': instance_type
                         })
+
+            # No vendor fabric matched. The shared RDMA device plugin is
+            # vendor-neutral, so it is recognised by what it advertises on the
+            # nodes this request can use rather than by a label.
+            shared_rdma_resources = sorted({
+                resource_key for node in nodes if not k8s_resource_key or
+                k8s_resource_key in node.status.allocatable
+                for resource_key, amount in node.status.allocatable.items()
+                if resource_key.startswith(
+                    SHARED_RDMA_DEVICE_RESOURCE_PREFIX) and int(amount) > 0
+            })
+            if len(shared_rdma_resources) == 1:
+                return (KubernetesHighPerformanceNetworkType.RDMA_SHARED_DEVICE,
+                        {
+                            'rdma_resource': shared_rdma_resources[0]
+                        })
+            if shared_rdma_resources:
+                # Which one carries the training fabric is not something the
+                # nodes say, and a wrong guess would silently pick a slower one.
+                logger.warning(
+                    f'Context {context!r} advertises several shared RDMA '
+                    f'device resources ({", ".join(shared_rdma_resources)}); '
+                    'not enabling RDMA for network_tier: best. Request the '
+                    'intended one through pod_config.')
 
         except exceptions.KubeAPIUnreachableError:
             # If we can't reach the cluster, assume no high perf networking
