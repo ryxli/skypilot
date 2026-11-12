@@ -42,6 +42,8 @@ SNAPSHOT_GENERATIONS_DIRECTORY_NAME = 'generations'
 SNAPSHOT_MANIFEST_VERSION = 1
 _CONTAINER_KEEPER_STEP_NAME = 'sky-container-keeper'
 _SKYLET_KEEPER_STEP_NAME = 'sky-skylet-keeper'
+_DOCKER_HUB_DOMAINS = frozenset(
+    {'docker.io', 'index.docker.io', 'registry-1.docker.io'})
 
 
 def _sbatch_log_path(base_dir: str, job_id: str) -> str:
@@ -1345,11 +1347,23 @@ def _wait_for_job_ready(
     2. The ready signal file never appears
     """
     poll_interval_seconds = 1
+    # An NFS client keeps a failed lookup until the directory's cached
+    # attributes expire (acdirmax, 60s by default), so the login node can miss
+    # the signal for up to a minute after the allocation creates it. Reading a
+    # directory revalidates it: read the cluster directory, which the
+    # allocation may have just created, and its parent before each probe.
+    cluster_dir = os.path.dirname(ready_signal)
+    revalidate = login_node_runner.command_as_user([
+        'find', f'{os.path.dirname(cluster_dir)}/', cluster_dir, '-maxdepth',
+        '1', '-name',
+        os.path.basename(ready_signal), '-quit'
+    ])
+    probe = (f'{revalidate} >/dev/null 2>&1; '
+             f'{_file_exists_command(login_node_runner, ready_signal)}')
 
     while True:
         rc, _ = _run_on_login_node(login_node_runner,
-                                   _file_exists_command(login_node_runner,
-                                                        ready_signal),
+                                   probe,
                                    'Failed to inspect Slurm startup readiness.',
                                    tolerate_returncodes=(1,))
         if rc == 0:
@@ -1571,6 +1585,8 @@ def _create_virtual_instance(
     # For non-Docker Hub registries, pyxis/enroot requires '#' separator
     # between registry and path. See:
     # https://github.com/NVIDIA/pyxis/wiki/Usage#registry-syntax
+    # A Docker Hub image is given without a registry: enroot 4.0 takes
+    # `docker.io#` literally and fails to fetch its manifest.
     container_image = resources.get('image_id')
     if snapshot_manifest is not None:
         if container_image is None:
@@ -1590,10 +1606,10 @@ def _create_virtual_instance(
             parts = container_image.split('/', 1)
             if len(parts) > 1:
                 maybe_domain, maybe_path = parts
-                is_custom_registry = ('.' in maybe_domain or
-                                      ':' in maybe_domain or
-                                      maybe_domain == 'localhost')
-                if is_custom_registry:
+                if maybe_domain in _DOCKER_HUB_DOMAINS:
+                    container_image = maybe_path
+                elif ('.' in maybe_domain or ':' in maybe_domain or
+                      maybe_domain == 'localhost'):
                     container_image = f'{maybe_domain}#{maybe_path}'
     container_name = slurm_utils.pyxis_container_name(cluster_name_on_cloud)
 

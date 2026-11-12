@@ -9,6 +9,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import time
 from typing import Dict, List, Optional
 
@@ -94,6 +95,36 @@ def _run(home: pathlib.Path, mode: str = 'ok', path: Optional[str] = None):
 def _uv_calls(home: pathlib.Path):
     log = home / 'uv.log'
     return log.read_text().splitlines() if log.exists() else []
+
+
+@pytest.mark.parametrize('exit_code', [0, 9])
+def test_stale_runtime_rebuild_only_publishes_a_working_env(
+        fake_home, tmp_path, exit_code):
+    runtime = tmp_path / 'node runtime'
+    unrelated = tmp_path / 'node'
+    unrelated.touch()
+    venv = runtime / constants.SKY_REMOTE_PYTHON_ENV_NAME
+    (venv / 'bin').mkdir(parents=True)
+    (venv / 'bin/python').symlink_to(tmp_path / 'removed-interpreter')
+    (runtime / '.sky').mkdir()
+    uv = fake_home / '.local/bin/uv'
+    uv.write_text('#!/bin/sh\n[ "$1" = -V ] && exit 0\n'
+                  f'[ {exit_code} = 0 ] || exit {exit_code}\n'
+                  'mkdir -p "$3/bin" && ln -s /bin/sh "$3/bin/python"\n')
+    result = subprocess.run(
+        [_bash(), '-c', constants.UV_INSTALLATION_COMMANDS],
+        cwd=tmp_path,
+        env={
+            **_env(fake_home), 'SKY_RUNTIME_DIR': str(runtime)
+        },
+        check=False)
+    assert unrelated.exists()
+    assert result.returncode == exit_code
+    pointer = runtime / '.sky/python_path'
+    if exit_code:
+        assert not pointer.exists()
+    else:
+        assert pathlib.Path(pointer.read_text().strip()).samefile('/bin/sh')
 
 
 def _env_dir(home: pathlib.Path) -> pathlib.Path:
@@ -194,3 +225,61 @@ def test_skipped_without_python3(fake_home, tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert not _env_dir(fake_home).exists()
     assert not _uv_calls(fake_home)
+
+
+def test_runtime_uv_pip_ignores_workload_python_selection(tmp_path):
+    """Runtime uv commands must not let a workload UV_PYTHON choose its env."""
+    uv = shutil.which('uv')
+    assert uv is not None
+
+    home = tmp_path / 'home'
+    runtime_dir = tmp_path / 'runtime'
+    runtime_env = runtime_dir / constants.SKY_REMOTE_PYTHON_ENV_NAME
+    workload_env = tmp_path / 'workload'
+    for env_dir in (runtime_env, workload_env):
+        subprocess.run([sys.executable, '-m', 'venv', str(env_dir)], check=True)
+    for env_dir, name in ((runtime_env, 'runtime-marker'), (workload_env,
+                                                            'workload-marker')):
+        site_packages = subprocess.check_output([
+            str(env_dir / 'bin' / 'python'), '-c',
+            'import site; print(site.getsitepackages()[0])'
+        ],
+                                                text=True).strip()
+        marker = pathlib.Path(
+            site_packages) / f'{name.replace("-", "_")}-0.0.dist-info'
+        marker.mkdir()
+        (marker / 'METADATA').write_text(f'Name: {name}\nVersion: 0.0\n')
+    workload_config = (workload_env / 'pyvenv.cfg').read_text()
+
+    uv_path = home / '.local' / 'bin' / 'uv'
+    uv_path.parent.mkdir(parents=True)
+    uv_path.symlink_to(uv)
+    env = os.environ.copy()
+    env.update({
+        'HOME': str(home),
+        'SKY_RUNTIME_DIR': str(runtime_dir),
+        'VIRTUAL_ENV': str(workload_env),
+        'UV_PYTHON': str(workload_env / 'bin' / 'python'),
+        'UV_SYSTEM_PYTHON': 'false',
+    })
+    proc = subprocess.run(
+        ['bash', '-c', f'{constants.SKY_UV_PIP_CMD} list --offline'],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False)
+
+    assert proc.returncode == 0, proc.stderr
+    assert 'runtime-marker' in proc.stdout
+    assert 'workload-marker' not in proc.stdout
+    assert (workload_env / 'pyvenv.cfg').read_text() == workload_config
+    proc = subprocess.run([
+        'bash', '-c', f'{constants.SKY_UV_RUN_CMD} --offline python -c '
+        '"import sys; print(sys.prefix)"'
+    ],
+                          env=env,
+                          capture_output=True,
+                          text=True,
+                          check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert pathlib.Path(proc.stdout.strip()).resolve() == runtime_env.resolve()

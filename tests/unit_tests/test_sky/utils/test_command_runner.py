@@ -1591,6 +1591,62 @@ class TestRemoteHomeDirLookup:
             0]
         mock_sleep.assert_not_called()
 
+    @pytest.mark.parametrize('slurm_user', [None, 'alice'])
+    def test_slurm_container_home_retry_shares_rsync_deadline(
+            self, slurm_user) -> None:
+        """A transient container-home failure must not reset the rsync budget."""
+        runner = command_runner.SlurmCommandRunner(
+            node=('login.example.com', 22),
+            ssh_user='ubuntu',
+            ssh_private_key=None,
+            sky_dir='/home/alice/.sky_clusters/test',
+            skypilot_runtime_dir='/tmp/test',
+            job_id='123',
+            slurm_node='node-1',
+            container_args='--container-name=test:exec',
+            slurm_user=slurm_user)
+        clock = [1000.0]
+        lookup_timeouts = []
+        rsync_timeouts = []
+
+        def get_home(timeout):
+            lookup_timeouts.append(timeout)
+            if len(lookup_timeouts) == 1:
+                clock[0] += 5
+                raise exceptions.CommandError(255, '', 'refused', None)
+            return '/container/home'
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        def fake_run_with_log(_command, *_args, **kwargs):
+            rsync_timeouts.append(kwargs['timeout'])
+            return 0, '', ''
+
+        with mock.patch.object(runner,
+                               'get_remote_home_dir',
+                               side_effect=get_home), \
+             mock.patch.object(command_runner.common_utils.Backoff,
+                               'current_backoff', return_value=1), \
+             mock.patch.object(command_runner.log_lib,
+                               'run_with_log',
+                               side_effect=fake_run_with_log), \
+             mock.patch.object(command_runner.time,
+                               'sleep',
+                               side_effect=fake_sleep), \
+             mock.patch.object(command_runner.time,
+                               'monotonic',
+                               side_effect=lambda: clock[0]):
+            runner.rsync('/tmp',
+                         '~/sky_workdir',
+                         up=True,
+                         stream_logs=False,
+                         max_retry=1,
+                         timeout=30)
+
+        assert lookup_timeouts == [30, 24]
+        assert rsync_timeouts == [24]
+
     def test_lookup_retries_share_the_rsync_deadline(self) -> None:
         """A wedged lookup cannot overshoot the rsync's total timeout.
 
@@ -2300,3 +2356,55 @@ class TestRsyncSkyignoreFilter:
         ]
         assert filters == expected + ['dir-merge,- .skyignore']
         assert '--filter=merge ' not in command
+
+
+class TestSlurmContainerSetup:
+
+    @staticmethod
+    def _container_runner():
+        return command_runner.SlurmCommandRunner(
+            node=('login.example.com', 22),
+            ssh_user='root',
+            ssh_private_key=None,
+            sky_dir='/home/alice/.sky_clusters/test',
+            skypilot_runtime_dir='/tmp/test',
+            job_id='123',
+            slurm_node='node-1',
+            container_args='--container-name=test:exec')
+
+    @pytest.mark.parametrize('host_returncode', [0, 1])
+    def test_setup_runs_on_host_and_container_at_once(self, host_returncode):
+        runner = self._container_runner()
+        # Each side waits for the other, so running them in turn times out.
+        both_started = threading.Barrier(2, timeout=10)
+
+        def run_via_srun(cmd, in_container, **kwargs):
+            del cmd, kwargs
+            both_started.wait()
+            if in_container:
+                return 0, 'container', ''
+            return host_returncode, 'host', ''
+
+        with mock.patch.object(runner,
+                               '_run_via_srun',
+                               side_effect=run_via_srun):
+            result = runner.run_setup('true', require_outputs=True)
+
+        # A host failure is the setup's result; otherwise the container's is.
+        assert result[1] == ('host' if host_returncode else 'container')
+
+    def test_setup_files_sync_to_host_and_container_at_once(self):
+        runner = self._container_runner()
+        both_started = threading.Barrier(2, timeout=10)
+        targets = []
+
+        def rsync_via_srun(**kwargs):
+            both_started.wait()
+            targets.append(kwargs['in_container'])
+
+        with mock.patch.object(runner,
+                               '_rsync_via_srun',
+                               side_effect=rsync_via_srun):
+            runner.rsync_setup('/local', '/remote', up=True)
+
+        assert sorted(targets) == [False, True]
