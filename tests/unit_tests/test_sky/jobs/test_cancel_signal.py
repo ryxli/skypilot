@@ -497,13 +497,14 @@ async def test_controller_takes_signals_off_the_event_loop(signal_dir):
     pool kept for them, and the event loop keeps running while they do."""
     manager = controller_module.ControllerManager('test-uuid')
     job_task = mock.MagicMock()
+    job_task.done.return_value = False
     manager.job_tasks[7] = job_task
     cancel_signal.write(7, 'graceful:30')
     cancel_signal.write(8, '')  # A job of another controller process.
     _make(signal_dir, 'waiting_jobs.marker')
 
     listing_threads: List[str] = []
-    take_threads: List[str] = []
+    read_threads: List[str] = []
     ticks_during_listing = []
     real_listdir = os.listdir
 
@@ -531,8 +532,8 @@ async def test_controller_takes_signals_off_the_event_loop(signal_dir):
     ticker = asyncio.create_task(tick())
     with mock.patch.object(controller_module.os, 'listdir', slow_listdir), \
          mock.patch.object(
-             controller_module.cancel_signal, 'take',
-             _record_calling_thread(cancel_signal.take, take_threads)), \
+             controller_module.cancel_signal, 'read',
+             _record_calling_thread(cancel_signal.read, read_threads)), \
          mock.patch.object(controller_module.asyncio, 'sleep',
                            new=stop_after_the_pass):
         with pytest.raises(_StopLoop):
@@ -540,16 +541,14 @@ async def test_controller_takes_signals_off_the_event_loop(signal_dir):
     await ticker
 
     assert _all_in_the_signal_pool(listing_threads)
-    assert _all_in_the_signal_pool(take_threads)
+    assert _all_in_the_signal_pool(read_threads)
     # The loop ran other work during the 0.3 s listing.
     assert len(ticks_during_listing) >= 5
-    # Job 7 was cancelled with the settings of its signal, and the signal is
-    # gone. Job 8 is not run here, so its signal is not touched. The lock file
-    # is left to the garbage collector.
+    # Keep the signal until the job loop persists cancellation.
     job_task.cancel.assert_called_once_with()
     assert manager._cancel_info[7] == (True, 30)  # pylint: disable=protected-access
     assert _names(signal_dir) == [
-        '7.lock', '8', '8.lock', 'waiting_jobs.marker'
+        '7', '7.lock', '8', '8.lock', 'waiting_jobs.marker'
     ]
 
 
@@ -562,6 +561,7 @@ async def test_cancel_is_taken_while_the_shared_thread_pool_is_full(signal_dir):
     del signal_dir
     manager = controller_module.ControllerManager('test-uuid')
     job_task = mock.MagicMock()
+    job_task.done.return_value = False
     manager.job_tasks[7] = job_task
     cancel_signal.write(7, 'graceful:30')
 
@@ -636,6 +636,7 @@ async def test_controller_skips_a_signal_that_is_gone(signal_dir):
     collector removes the signal of a job that is over)."""
     manager = controller_module.ControllerManager('test-uuid')
     job_task = mock.MagicMock()
+    job_task.done.return_value = False
     manager.job_tasks[7] = job_task
     real_listdir = os.listdir
 
@@ -652,16 +653,12 @@ async def test_controller_skips_a_signal_that_is_gone(signal_dir):
 
 
 @pytest.mark.asyncio
-async def test_claimed_job_is_checked_without_listing(signal_dir):
-    """A job that was cancelled while it waited is cancelled when a controller
-    process claims it. The check is one file lookup in a thread of the signal
-    pool: it does not list the directory, so it does not cost more when the
-    directory is big."""
+async def test_claimed_cancel_reaches_job_loop_without_listing(signal_dir):
     manager = controller_module.ControllerManager('test-uuid')
     manager.start_job = mock.AsyncMock()
     cancel_signal.write(7, '')
     cancel_signal.write(8, '')  # Not the claimed job.
-    waiting = [{'job_id': 7, 'pool': None}]
+    waiting = [{'job_id': 7, 'pool': None, 'reattaching': False}]
 
     async def claim(**kwargs):
         del kwargs
@@ -674,39 +671,17 @@ async def test_claimed_job_is_checked_without_listing(signal_dir):
     def no_listing(path):
         raise AssertionError(f'{path} was listed')
 
-    lookup_threads: List[str] = []
-    removal_threads: List[str] = []
-    set_cancelled = mock.AsyncMock()
     with mock.patch.object(controller_module.os, 'listdir', no_listing), \
-         mock.patch.object(
-             controller_module.cancel_signal, 'exists',
-             _record_calling_thread(cancel_signal.exists, lookup_threads)), \
-         mock.patch.object(
-             controller_module.cancel_signal, 'remove',
-             _record_calling_thread(cancel_signal.remove, removal_threads)), \
          mock.patch.object(controller_module.controller_utils,
                            'get_number_of_jobs_controllers', return_value=1), \
          mock.patch.object(controller_module.metrics_lib, 'METRICS_ENABLED',
                            False), \
-         mock.patch.object(controller_module.managed_job_utils,
-                           'event_callback_func'), \
          mock.patch.object(managed_job_state, 'get_waiting_job_async',
                            new=claim), \
-         mock.patch.object(
-             managed_job_state, 'get_status_async',
-             new=mock.AsyncMock(
-                 return_value=managed_job_state.ManagedJobStatus.PENDING)), \
-         mock.patch.object(managed_job_state, 'set_cancelling_async',
-                           new=mock.AsyncMock()), \
-         mock.patch.object(managed_job_state, 'set_cancelled_async',
-                           new=set_cancelled), \
          mock.patch.object(controller_module.asyncio, 'sleep',
                            new=stop_when_idle):
         with pytest.raises(_StopLoop):
             await manager.monitor_loop()
 
-    manager.start_job.assert_not_called()
-    assert set_cancelled.await_args.kwargs['job_id'] == 7
-    assert _all_in_the_signal_pool(lookup_threads)
-    assert _all_in_the_signal_pool(removal_threads)
-    assert _names(signal_dir) == ['7.lock', '8', '8.lock']
+    manager.start_job.assert_awaited_once_with(7, None)
+    assert cancel_signal.exists(7) and cancel_signal.exists(8)

@@ -4675,6 +4675,9 @@ class ControllerManager:
                 job_id=job_id,
                 callback_func=managed_job_utils.event_callback_func(
                     job_id=job_id, task_id=task_id, task=dag.tasks[task_id]))
+            # Shutdown checks this file until the database can carry the cancel
+            # across controller recovery.
+            await cancel_signal.in_thread(cancel_signal.remove, job_id)
 
             # Download logs before cleanup so they remain accessible after
             # cancellation. This is best-effort - if the cluster is already
@@ -4816,16 +4819,20 @@ class ControllerManager:
                 if not cancel.isdigit():
                     # Not a signal: other files live in this directory too.
                     continue
+                job_id = int(cancel)
                 async with self._job_tasks_lock:
-                    job_id = int(cancel)
+                    if job_id not in self.job_tasks:
+                        continue
+                content = await cancel_signal.in_thread(cancel_signal.read,
+                                                        job_id)
+                if content is None:
+                    continue
+                async with self._job_tasks_lock:
                     if job_id in self.job_tasks:
                         task = self.job_tasks[job_id]
-                        content = await cancel_signal.in_thread(
-                            cancel_signal.take, job_id)
-                        if content is None:
-                            # The signal is gone since the directory was
-                            # listed.
+                        if task.done() or job_id in self._cancel_info:
                             continue
+
                         logger.info(f'Cancelling job {job_id}')
 
                         # Parse and store graceful cancel info before
@@ -5080,6 +5087,13 @@ class ControllerManager:
                     running_units >= max_units):
                 logger.info('Too many jobs running, waiting for 60 seconds')
                 await asyncio.sleep(60)
+                continue
+
+            # A claim already past this check when the mark appears still lands;
+            # the next server adopts that job, as it did every job before this.
+            if os.path.exists(jobs_constants.CONTROLLERS_DRAINING_PATH):
+                logger.info('API server is shutting down; not claiming jobs')
+                await asyncio.sleep(10)
                 continue
 
             # Check if there are any jobs that are waiting to launch
