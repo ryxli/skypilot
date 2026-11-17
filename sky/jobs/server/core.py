@@ -1840,6 +1840,11 @@ def queue_v2_api(
         submitted_after=submitted_after,
         submitted_before=submitted_before,
         include_counts=include_counts)
+    workspaces = skypilot_config.get_nested(('workspaces',), {})
+    for job in jobs:
+        if job.get('workspace') is not None:
+            job['workspace_name'] = skypilot_config.get_workspace_name(
+                job['workspace'], workspaces)
     if fields:
         # The queue records carry every known column (None for the ones the
         # query didn't select). Callers that pass ``fields`` have declared
@@ -1851,14 +1856,13 @@ def queue_v2_api(
         # always kept: the server force-selects them (see _update_fields)
         # and clients key records on them.
         keep = set(fields) | {'job_id', 'task_id', 'status'}
+        # Keep the display name enrichment for explicit workspace requests.
+        if 'workspace' in keep:
+            keep.add('workspace_name')
         jobs = [{k: v for k, v in job.items() if k in keep} for job in jobs]
-    workspaces = skypilot_config.get_nested(('workspaces',), {})
     region_display_names: Dict[Tuple[Optional[str], Optional[str]],
                                Tuple[Optional[str], bool]] = {}
     for job in jobs:
-        if job.get('workspace') is not None:
-            job['workspace_name'] = skypilot_config.get_workspace_name(
-                job['workspace'], workspaces)
         # The display name of the Kubernetes context the job runs on comes
         # from the config of the API server, which the jobs controller does
         # not need to see. Like the workspace name, it is only set when it
