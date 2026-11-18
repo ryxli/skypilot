@@ -2512,6 +2512,17 @@ def get_config_schema():
                 'provision_timeout': {
                     'type': 'integer',
                 },
+                'setup_srun_options': {
+                    'type': 'array',
+                    'items': {
+                        'type': 'string',
+                        'minLength': 1
+                    },
+                },
+                'setup_container_mode': {
+                    'type': 'string',
+                    'enum': ['named', 'fresh'],
+                },
                 'poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
                 'max_poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
                 'submit_as_user': {
