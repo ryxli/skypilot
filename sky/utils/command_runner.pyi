@@ -30,7 +30,8 @@ def validate_username_is_shell_safe(user: str, kind: str) -> None:
 
 def wrap_command_as_user(argv: List[str],
                          user: str,
-                         use_sudo: bool = ...) -> str:
+                         use_sudo: bool = ...,
+                         current_user: Optional[str] = ...) -> str:
     ...
 
 
