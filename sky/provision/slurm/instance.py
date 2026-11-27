@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type, Union
+from typing import (Any, Callable, Dict, List, NoReturn, Optional, Set, Tuple,
+                    Type, Union)
 import uuid
 
 import colorama
@@ -1381,12 +1382,14 @@ def _wait_for_job_ready(
     job_id: str,
     ready_signal: str,
     slurm_log: str,
+    *,
+    on_wait: Optional[Callable[[str], None]] = None,
 ) -> None:
     """Wait for Slurm job initialization to complete.
 
-    Polls while the job is running. Fails if:
-    1. The job exits/fails (state not in PENDING/RUNNING/CONFIGURING)
-    2. The ready signal file never appears
+    The optional callback receives the job ID after an unsuccessful probe of
+    a live allocation. It may pause the request; the next attempt reattaches
+    to the same job and probes readiness again.
     """
     poll_interval_seconds = 1
     # An NFS client keeps a failed lookup until the directory's cached
@@ -1420,22 +1423,33 @@ def _wait_for_job_ready(
                     f'Slurm job {job_id} exited ({job_state}) '
                     'before initialization completed. See sbatch '
                     f'logs for details: {slurm_log}')
+            if on_wait is not None:
+                on_wait(job_id)
             time.sleep(poll_interval_seconds)
     except (RuntimeError, exceptions.CommandError) as error:
-        stdout = ''
-        try:
-            _, stdout, _ = login_node_runner.run(['cat', '--', slurm_log],
-                                                 require_outputs=True,
-                                                 stream_logs=False)
-        except (exceptions.CommandError, OSError, RuntimeError,
-                subprocess.SubprocessError) as log_error:
-            logger.debug(f'Failed to read Slurm startup log: {log_error}')
-        if stdout:
-            logger.error(f'=== Slurm job logs ({slurm_log}) ===\n'
-                         f'{stdout}'
-                         f'=== End of Slurm job logs ===')
-        raise exceptions.SlurmStartupError(str(error), job_id,
-                                           stdout) from error
+        _raise_startup_error(login_node_runner, job_id, slurm_log, error)
+
+
+def _raise_startup_error(
+    login_node_runner: 'command_runner.SSHCommandRunner',
+    job_id: str,
+    slurm_log: str,
+    error: BaseException,
+) -> NoReturn:
+    """Read startup diagnostics and raise the allocation's original failure."""
+    stdout = ''
+    try:
+        _, stdout, _ = login_node_runner.run(['cat', '--', slurm_log],
+                                             require_outputs=True,
+                                             stream_logs=False)
+    except (exceptions.CommandError, OSError, RuntimeError,
+            subprocess.SubprocessError) as log_error:
+        logger.debug(f'Failed to read Slurm startup log: {log_error}')
+    if stdout:
+        logger.error(f'=== Slurm job logs ({slurm_log}) ===\n'
+                     f'{stdout}'
+                     f'=== End of Slurm job logs ===')
+    raise exceptions.SlurmStartupError(str(error), job_id, stdout) from error
 
 
 def _cancel_and_wait_until_gone(client: 'slurm.SlurmClient', job_id: str,
@@ -1957,6 +1971,8 @@ def create_virtual_instance(
                                    None]] = None,
     wait_for_job_nodes: Optional[Callable[..., None]] = None,
     partition_info: Optional['slurm.SlurmPartition'] = None,
+    on_ready_wait: Optional[Callable[[str], None]] = None,
+    resume_job_id: Optional[str] = None,
 ) -> common.ProvisionRecord:
     """Creates a Slurm virtual instance from the config.
 
@@ -1967,6 +1983,8 @@ def create_virtual_instance(
     callables. Staging runs only for a new allocation, after snapshot cleanup
     and before submission. Node waiters use the native five-argument contract;
     registered provisioners bind any additional policy context.
+    A supplied resume_job_id pins reattachment to that allocation, including
+    after it ends; it must never fall through to a replacement submission.
     """
     provider_config = config.provider_config
     partition = slurm_utils.get_partition_from_config(provider_config)
@@ -1989,10 +2007,10 @@ def create_virtual_instance(
     # cancelled or has finished. Jobs can get stuck in COMPLETING if epilog
     # scripts hang or tasks don't respond to signals, so we wait with a
     # timeout.
-    completing_jobs = client.query_jobs(
+    completing_jobs = ([] if resume_job_id is not None else client.query_jobs(
         cluster_name_on_cloud,
         ['completing'],
-    )
+    ))
     start_time = time.time()
     while (completing_jobs and
            time.time() - start_time < _JOB_TERMINATION_TIMEOUT_SECONDS):
@@ -2013,10 +2031,13 @@ def create_virtual_instance(
                            'associated with the job.')
 
     # Check if job already exists
-    existing_jobs = client.query_jobs(
-        cluster_name_on_cloud,
-        ['pending', 'configuring', 'running'],
-    )
+    if resume_job_id is not None:
+        existing_jobs = [resume_job_id]
+    else:
+        existing_jobs = client.query_jobs(
+            cluster_name_on_cloud,
+            ['pending', 'configuring', 'running'],
+        )
 
     provision_timeout: int = provider_config['provision_timeout']
     wait_str = ('indefinitely'
@@ -2038,6 +2059,9 @@ def create_virtual_instance(
                      'left held by an earlier launch')
         _cancel_and_wait_until_gone(client, job_id, cluster_name_on_cloud,
                                     left_held)
+        if resume_job_id is not None:
+            raise exceptions.SlurmStartupError(
+                f'{left_held}; it was cancelled.', job_id, '')
         logger.info(f'{left_held}; it was cancelled, and a new job is '
                     'submitted.')
         existing_jobs = []
@@ -2051,15 +2075,35 @@ def create_virtual_instance(
         logger.debug(f'Job with name {cluster_name_on_cloud} already exists '
                      f'(JOBID: {job_id})')
         _record_allocation(cluster_name, slurm_cluster, job_id)
+        reattaching = resume_job_id is not None or on_ready_wait is not None
+        base_dir = (_resolve_sky_base_dir(client, provider_config)
+                    if reattaching else None)
+        login_node_runner = (_make_login_node_runner(provider_config)
+                             if reattaching else None)
 
         # Wait for nodes to be allocated (job might be in PENDING state)
-        wait_for_job_nodes(client, job_id, provision_timeout, partition,
-                           on_pending)
+        try:
+            wait_for_job_nodes(client, job_id, provision_timeout, partition,
+                               on_pending)
+        except RuntimeError as error:
+            if login_node_runner is not None and base_dir is not None:
+                _raise_startup_error(login_node_runner, job_id,
+                                     _sbatch_log_path(base_dir, job_id), error)
+            raise
         _record_nodes_allocated(cluster_name, slurm_cluster, job_id)
         nodes, _ = client.get_job_nodes(job_id)
         # Reset spinner since nodes are now allocated
         rich_utils.force_update_status(
             ux_utils.spinner_message('Launching', cluster_name=cluster_name))
+        if login_node_runner is not None and base_dir is not None:
+            _wait_for_job_ready(
+                login_node_runner,
+                client,
+                job_id,
+                f'{_sky_cluster_home_dir(base_dir, cluster_name_on_cloud)}'
+                '/.sky_sbatch_ready',
+                _sbatch_log_path(base_dir, job_id),
+                on_wait=on_ready_wait)
         return common.ProvisionRecord(
             provider_name='slurm',
             region=region,
@@ -2186,6 +2230,7 @@ def create_virtual_instance(
         job_id,
         ready_signal,
         slurm_log,
+        on_wait=on_ready_wait,
     )
 
     return common.ProvisionRecord(
