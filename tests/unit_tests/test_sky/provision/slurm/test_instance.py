@@ -2145,11 +2145,14 @@ def test_render_provision_script_has_no_control_plane_side_effects(
         assert '--container-image=' not in script
 
 
-@pytest.mark.parametrize(('existing', 'restoring'), [(False, False),
-                                                     (False, True),
-                                                     (True, False)])
+@pytest.mark.parametrize(('existing', 'restoring', 'resuming', 'yielding'),
+                         [(False, False, False, True),
+                          (False, True, False, True),
+                          (True, False, False, False),
+                          (True, False, False, True),
+                          (True, False, True, False)])
 def test_create_keeps_staging_and_readiness_in_native_lifecycle(
-        monkeypatch, existing, restoring):
+        monkeypatch, existing, restoring, resuming, yielding):
     provider = dict(_PROVIDER_CONFIG,
                     cluster='test',
                     partition='dev',
@@ -2188,12 +2191,13 @@ def test_create_keeps_staging_and_readiness_in_native_lifecycle(
                         lambda _: 'cgroup')
     monkeypatch.setattr(instance, '_resolve_skypilot_runtime_dir',
                         lambda *_: '/tmp/sky/test')
-    monkeypatch.setattr(instance, '_record_allocation', lambda *_: None)
+    monkeypatch.setattr(instance, '_record_allocation',
+                        lambda *_: events.append('record'))
     monkeypatch.setattr(instance, '_record_nodes_allocated', lambda *_: None)
     monkeypatch.setattr(instance.rich_utils, 'force_update_status',
                         lambda _: None)
     wait_nodes = mock.Mock(side_effect=lambda *_a, **_k: events.append('nodes'))
-    ready = mock.Mock(side_effect=lambda *_: events.append('ready'))
+    ready = mock.Mock(side_effect=lambda *_a, **_k: events.append('ready'))
     monkeypatch.setattr(instance, '_wait_for_job_ready', ready)
     check = mock.Mock(side_effect=lambda *_: events.append('check'))
     monkeypatch.setattr(instance, '_release_if_request_kept', check)
@@ -2202,6 +2206,7 @@ def test_create_keeps_staging_and_readiness_in_native_lifecycle(
     stage = mock.Mock(side_effect=lambda *_: events.append('stage'))
     client.submit_job.side_effect = lambda *_, **_kwargs: (events.append(
         'submit') or '123')
+    on_ready_wait = mock.Mock() if yielding else None
 
     record = instance.create_virtual_instance(
         'test',
@@ -2212,28 +2217,36 @@ def test_create_keeps_staging_and_readiness_in_native_lifecycle(
         render_script=renderer,
         stage_files=stage,
         wait_for_job_nodes=wait_nodes,
+        on_ready_wait=on_ready_wait,
+        resume_job_id='123' if resuming else None,
         partition_info=instance.slurm.SlurmPartition('dev', False, 3600, None))
 
     assert record.head_instance_id == 'job123-node'
     wait_nodes.assert_called_once_with(client, '123', 60, 'dev', mock.ANY)
-    if existing:
-        assert events == ['nodes']
-        renderer.assert_not_called()
-        stage.assert_not_called()
-        client.submit_job.assert_not_called()
-        ready.assert_not_called()
-        check.assert_not_called()
-        assert record.created_instance_ids == []
-        client.get_remote_home_dir.assert_not_called()
-    else:
-        expected = ['render'] + (['cleanup'] if restoring else [])
-        assert events == expected + [
-            'stage', 'submit', 'check', 'nodes', 'ready'
-        ]
+    if not existing or resuming or yielding:
         ready.assert_called_once_with(
             runner, client, '123',
             '/shared/sky/.sky_clusters/test/.sky_sbatch_ready',
-            '/shared/sky/.sky_provision/slurm-123.out')
+            '/shared/sky/.sky_provision/slurm-123.out',
+            on_wait=on_ready_wait)
+    else:
+        ready.assert_not_called()
+    if existing:
+        assert events == ['record', 'nodes'] + (
+            ['ready'] if resuming or yielding else [])
+        renderer.assert_not_called()
+        stage.assert_not_called()
+        client.submit_job.assert_not_called()
+        check.assert_not_called()
+        assert record.created_instance_ids == []
+        client.get_remote_home_dir.assert_not_called()
+        if resuming:
+            client.query_jobs.assert_not_called()
+    else:
+        expected = ['render'] + (['cleanup'] if restoring else [])
+        assert events == expected + [
+            'stage', 'submit', 'check', 'record', 'nodes', 'ready'
+        ]
         client.submit_job.assert_called_once_with(
             'dev', 'test', '/shared/sky/.sky_provision/test.sh', hold=True)
         stage.assert_called_once_with(runner, '/shared/sky/.sky_clusters/test')
@@ -2530,3 +2543,36 @@ def test_package_fragment_receives_only_missing_packages(
 def test_srun_on_node_does_not_propagate_login_limits():
     argv = shlex.split(instance._srun_on_node('123', 'node1', 'true'))
     assert argv[:2] == ['srun', '--propagate=NONE']
+
+
+@pytest.mark.parametrize('ready', [True, False])
+def test_readiness_callback_can_pause_without_teardown(monkeypatch, ready):
+    runner = mock.Mock()
+    runner.command_as_user.side_effect = shlex.join
+    client = mock.Mock()
+    client.get_job_state.return_value = 'RUNNING'
+    monkeypatch.setattr(instance, '_run_on_login_node', lambda *_a, **_k:
+                        (0 if ready else 1, ''))
+    pause = exceptions.ExecutionPausedError('initializing', 'wait', 10)
+    on_wait = mock.Mock(side_effect=pause)
+    if ready:
+        instance._wait_for_job_ready(runner,
+                                     client,
+                                     '123',
+                                     '/sky/ready',
+                                     '/sky/slurm.out',
+                                     on_wait=on_wait)
+        on_wait.assert_not_called()
+        client.get_job_state.assert_not_called()
+    else:
+        with pytest.raises(exceptions.ExecutionPausedError) as caught:
+            instance._wait_for_job_ready(runner,
+                                         client,
+                                         '123',
+                                         '/sky/ready',
+                                         '/sky/slurm.out',
+                                         on_wait=on_wait)
+        assert caught.value is pause
+        on_wait.assert_called_once_with('123')
+    runner.run.assert_not_called()
+    client.cancel_job.assert_not_called()
