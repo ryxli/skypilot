@@ -1888,15 +1888,17 @@ class TestProvisionTimeoutPassthrough:
         'CPUs/Task': '2',
     }
 
-    def _launch(self, config=None):
+    def _launch(self, config=None, **kwargs):
         return slurm_instance.create_virtual_instance(
             region='us-west-2',
             cluster_name='test-held',
             cluster_name_on_cloud='test-held',
             config=config or self._reuse_config(),
+            **kwargs,
         )
 
     @pytest.mark.parametrize('reason', ['JobHeldUser', 'BadConstraints'])
+    @pytest.mark.parametrize('pinned', [False, True])
     @patch('sky.provision.slurm.instance._wait_for_job_ready')
     @patch('sky.provision.slurm.instance._record_nodes_allocated')
     @patch('sky.provision.slurm.instance._record_allocation')
@@ -1906,15 +1908,12 @@ class TestProvisionTimeoutPassthrough:
     @patch('sky.provision.slurm.instance.slurm.SlurmClient')
     @patch('sky.provision.slurm.instance.command_runner.'
            'SlurmLoginNodeCommandRunner')
-    def test_reused_job_left_held_is_cancelled_and_resubmitted(
+    def test_reused_job_left_held_is_cancelled(
             self, mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
             mock_get_proctrack_type, mock_wait_for_job_nodes,
             mock_record_allocation, mock_record_nodes_allocated,
-            mock_wait_for_job_ready, held_job_check, reason):
-        """A job an earlier launch left held never ran. It is cancelled and,
-        once Slurm no longer lists it, a new job is submitted held, checked
-        and waited for, batch script readiness included, in the same
-        attempt."""
+            mock_wait_for_job_ready, held_job_check, reason, pinned):
+        """Replace a cancelled held job unless the request pins its ID."""
         del mock_record_nodes_allocated
         mock_client, mock_runner = self._reuse_mocks(
             mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
@@ -1925,6 +1924,22 @@ class TestProvisionTimeoutPassthrough:
             lambda name, states: []
             if states == ['completing'] else list(active))
         mock_client.cancel_job.side_effect = active.remove
+
+        if pinned:
+            stage = mock.Mock()
+            with pytest.raises(exceptions.SlurmStartupError,
+                               match='left held.*cancelled') as caught:
+                self._launch(resume_job_id='77', stage_files=stage)
+            assert caught.value.job_id == '77'
+            mock_client.cancel_job.assert_called_once_with('77')
+            mock_client.release_job.assert_not_called()
+            mock_client.submit_job.assert_not_called()
+            mock_record_allocation.assert_not_called()
+            mock_wait_for_job_nodes.assert_not_called()
+            mock_wait_for_job_ready.assert_not_called()
+            held_job_check.assert_not_called()
+            stage.assert_not_called()
+            return
 
         record = self._launch()
 
@@ -1941,9 +1956,12 @@ class TestProvisionTimeoutPassthrough:
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, '78', 120,
                                                         'gpu', mock.ANY, 5, 60)
         mock_wait_for_job_ready.assert_called_once_with(
-            mock_runner, mock_client, '78',
+            mock_runner,
+            mock_client,
+            '78',
             '/home/testuser/.sky_clusters/test-held/.sky_sbatch_ready',
-            '/home/testuser/.sky_provision/slurm-78.out')
+            '/home/testuser/.sky_provision/slurm-78.out',
+            on_wait=None)
         assert record.created_instance_ids == [
             slurm_utils.instance_id('78', 'node1')
         ]
@@ -2631,24 +2649,11 @@ srun() {{
             ports_to_open_on_launch=None,
         )
 
-    @patch('sky.provision.slurm.instance._wait_for_job_nodes')
-    @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
-    @patch('sky.provision.slurm.instance.slurm_utils.get_partition_info')
-    @patch('sky.provision.slurm.instance.slurm.SlurmClient')
-    @patch('sky.provision.slurm.instance.command_runner.'
-           'SlurmLoginNodeCommandRunner')
-    def test_container_script_format(self, mock_ssh_runner, mock_slurm_client,
-                                     mock_get_partition_info,
-                                     mock_get_proctrack_type,
-                                     mock_wait_for_job_nodes):
-        """Test that sbatch provision script for containers is correct."""
+    @staticmethod
+    def _make_container_config():
         from sky.provision import common
 
-        self._setup_mocks(mock_ssh_runner, mock_slurm_client,
-                          mock_get_partition_info, 'gpu')
-        mock_get_proctrack_type.return_value = 'cgroup'
-
-        config = common.ProvisionConfig(
+        return common.ProvisionConfig(
             provider_config={
                 'ssh': {
                     'hostname': 'login.example.com',
@@ -2675,6 +2680,22 @@ srun() {{
             resume_stopped_nodes=False,
             ports_to_open_on_launch=None,
         )
+
+    @patch('sky.provision.slurm.instance._wait_for_job_nodes')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_partition_info')
+    @patch('sky.provision.slurm.instance.slurm.SlurmClient')
+    @patch('sky.provision.slurm.instance.command_runner.'
+           'SlurmLoginNodeCommandRunner')
+    def test_container_script_format(self, mock_ssh_runner, mock_slurm_client,
+                                     mock_get_partition_info,
+                                     mock_get_proctrack_type,
+                                     mock_wait_for_job_nodes):
+        """Test that sbatch provision script for containers is correct."""
+        self._setup_mocks(mock_ssh_runner, mock_slurm_client,
+                          mock_get_partition_info, 'gpu')
+        mock_get_proctrack_type.return_value = 'cgroup'
+        config = self._make_container_config()
 
         written_script = self._run_and_capture_script('test-cluster', config)
         assert_sbatch_matches_snapshot('containers', written_script)
