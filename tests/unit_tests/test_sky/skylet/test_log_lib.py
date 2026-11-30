@@ -202,7 +202,8 @@ def test_kai_task_runner_holds_result_on_shutdown(monkeypatch, tmp_path,
     monkeypatch.setattr(log_lib, 'run_with_log', run_shell)
     monkeypatch.setattr(log_lib.time, 'sleep', release)
     assert log_lib.run_bash_command_with_log(
-        'echo ran', str(tmp_path / 'run.log'),
+        'test -z "${SKYPILOT_K8S_TASK_GROUP+x}" && echo ran',
+        str(tmp_path / 'run.log'),
         with_ray=True) == (143 if shutdown == 'before_start' else 0)
     assert sleeps == ([] if shutdown == 'none' else [1])
 

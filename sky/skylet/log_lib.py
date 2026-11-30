@@ -458,10 +458,14 @@ def run_bash_command_with_log(bash_command: str,
             # Mark the session leader before it checks for shutdown. Keep the
             # shell as leader so the task watchdog doesn't kill a checkpoint
             # in progress when TERM reaches the whole group.
+            # /proc exposes the shell's initial environment. Unset the tag
+            # before executing user code so detached children don't also
+            # receive TERM when their launcher is responsible for forwarding.
             task_env = dict(os.environ, SKYPILOT_K8S_TASK_GROUP='1')
             inner_command = (
                 'trap : TERM; '
                 f'[ ! -e {shlex.quote(termination_file)} ] || exit 143; '
+                'unset SKYPILOT_K8S_TASK_GROUP; '
                 f'{inner_command}; exit $?')
         elif forward_sigterm:
             # Keep the script's exit code when TERM reaches the whole group.
