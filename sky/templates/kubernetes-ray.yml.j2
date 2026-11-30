@@ -1,3 +1,5 @@
+{% set graceful_task_shutdown = k8s_kai_queue_name and not high_availability %}
+{% set skylet_preemption_hook = preemption_hook_timeout | default(0) %}
 cluster_name: {{cluster_name_on_cloud}}
 
 # The maximum number of workers nodes to launch in addition to the head
@@ -643,7 +645,8 @@ available_node_types:
         - name: ray-node
           imagePullPolicy: Always
           image: {{image_id}}
-          {% if preemption_hook_timeout is defined and preemption_hook_timeout %}
+          {% if graceful_task_shutdown or skylet_preemption_hook %}
+          {% if skylet_preemption_hook %}
           # Forward kubelet SIGTERM to the skylet on the head pod.
           # Skylet isn't PID 1 in the pod (the setup bash script is)
           # so kubelet's SIGTERM doesn't reach it without this preStop
@@ -657,6 +660,7 @@ available_node_types:
           #
           # Polling loop replaces a blocking sleep so the pod doesn't
           # sit in Terminating after the hook has already finished.
+          {% endif %}
           lifecycle:
             preStop:
               exec:
@@ -664,6 +668,7 @@ available_node_types:
                 - /bin/sh
                 - -c
                 - |
+                  {% if skylet_preemption_hook %}
                   PID=$(pgrep -of 'sky\.skylet\.skylet' || true)
                   if [ -n "$PID" ]; then
                     kill -TERM "$PID" 2>/dev/null || true
@@ -675,8 +680,18 @@ available_node_types:
                       i=$((i+1))
                     done
                   fi
+                  {% endif %}
+                  {% if graceful_task_shutdown %}
+                  # Arm the TERM handler only during kubelet shutdown. An
+                  # ad hoc process-group signal must not exit the pod (#8972).
+                  touch "$SKYPILOT_K8S_TERMINATION_FILE"
+                  {% endif %}
           {% endif %}
           env:
+            {% if graceful_task_shutdown %}
+            - name: SKYPILOT_K8S_TERMINATION_FILE
+              value: /tmp/skypilot-pod-terminating
+            {% endif %}
             # Pin Ray's node IP to the address SkyPilot records as internal_ip
             # (status.podIP). On multi-NIC / hostNetwork nodes Ray may otherwise
             # auto-detect a different NIC and break multi-node rank ordering.
@@ -859,6 +874,42 @@ available_node_types:
           command: ["/bin/bash", "-c", "--"]
           args:
             - |
+              {% if graceful_task_shutdown %}
+              terminate_tasks() {
+                [[ -e "$SKYPILOT_K8S_TERMINATION_FILE" ]] || return 0
+                set +x
+                trap '' TERM INT
+                local proc stat pgid entry
+                local groups=()
+                # Ray uses a separate session per task. Match only the group
+                # leader marked by the SkyPilot task launcher, not Ray,
+                # SSH, or a sidecar. Signal all groups before waiting.
+                for proc in /proc/[0-9]*; do
+                  IFS= read -r stat 2>/dev/null < "$proc/stat" || continue
+                  # Fields following (comm) start with state, ppid, pgrp.
+                  read -r _ _ pgid _ <<< "${stat##*) }"
+                  [[ "$pgid" == "${proc##*/}" ]] || continue
+                  while IFS= read -r -d '' entry; do
+                    if [[ "$entry" == SKYPILOT_K8S_TASK_GROUP=1 ]]; then
+                      if kill -TERM -- "-$pgid" 2>/dev/null; then
+                        groups+=("$pgid")
+                      fi
+                      break
+                    fi
+                  done 2>/dev/null < "$proc/environ"
+                done
+                for pgid in "${groups[@]}"; do
+                  # The leader may exit before the trainer finishes its
+                  # checkpoint. Wait for the group, not just the leader.
+                  while kill -0 -- "-$pgid" 2>/dev/null; do sleep 0.2; done
+                done
+                # Exit as interrupted, not a successfully completed pod.
+                # Kubernetes still enforces the pod's grace period.
+                exit 143
+              }
+              trap terminate_tasks TERM
+              trap : INT
+              {% endif %}
               # Set -x to print the commands and their arguments as they are executed.
               # Useful for debugging.
               set -x
@@ -1918,9 +1969,10 @@ available_node_types:
               # Set +x to stop printing the commands and their arguments as they are executed.
               set +x
 
-              # SIGTERM keep-alive: trap ignores TERM/INT so wait is not interrupted;
-              # log_tail streams task logs; sleep loop keeps the pod alive until killed.
+              {% if not graceful_task_shutdown %}
+              # Preserve keep-alive when a process group receives TERM/INT.
               trap : TERM INT
+              {% endif %}
               log_tail &
               while true; do sleep infinity & wait $!; done
 

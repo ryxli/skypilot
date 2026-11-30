@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 import unittest
 
+import pytest
+
 from sky.skylet import log_lib
 
 
@@ -164,6 +166,45 @@ class TestRunWithLogTimeout(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(returncode, 0)
+
+
+@pytest.mark.parametrize('shutdown', ['none', 'before_start', 'after_start'])
+def test_kai_task_runner_holds_result_on_shutdown(monkeypatch, tmp_path,
+                                                  shutdown):
+    marker = tmp_path / "pod terminating"
+    monkeypatch.setenv('SKYPILOT_K8S_TERMINATION_FILE', str(marker))
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    monkeypatch.setattr(log_lib, 'make_task_bash_script',
+                        lambda command, **kwargs: command)
+    if shutdown == 'before_start':
+        marker.touch()
+
+    def run_shell(command, _log_path, *, env, **kwargs):
+        assert env['SKYPILOT_K8S_TASK_GROUP'] == '1'
+        result = subprocess.run(command,
+                                shell=kwargs['shell'],
+                                env=env,
+                                capture_output=True,
+                                text=True,
+                                timeout=3,
+                                check=False)
+        assert result.stdout == ('' if shutdown == 'before_start' else 'ran\n')
+        if shutdown == 'after_start':
+            marker.touch()
+        return result.returncode
+
+    sleeps = []
+
+    def release(seconds):
+        sleeps.append(seconds)
+        marker.unlink()
+
+    monkeypatch.setattr(log_lib, 'run_with_log', run_shell)
+    monkeypatch.setattr(log_lib.time, 'sleep', release)
+    assert log_lib.run_bash_command_with_log(
+        'echo ran', str(tmp_path / 'run.log'),
+        with_ray=True) == (143 if shutdown == 'before_start' else 0)
+    assert sleeps == ([] if shutdown == 'none' else [1])
 
 
 if __name__ == '__main__':

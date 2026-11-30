@@ -2466,8 +2466,12 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
     terminating_pods = kubernetes_utils.filter_pods(namespace, context, tags,
                                                     ['Terminating'])
     start_time = time.time()
-    while (terminating_pods and
-           time.time() - start_time < _TIMEOUT_FOR_POD_TERMINATION):
+    uses_kai = kai.uses_kai(provider_config)
+    while terminating_pods and (
+            time.time() - start_time < _TIMEOUT_FOR_POD_TERMINATION or
+        (uses_kai and any(
+            _pod_termination_grace(pod) > 0
+            for pod in terminating_pods.values()))):
         logger.debug(f'run_instances: Found {len(terminating_pods)} '
                      'terminating pods. Waiting them to finish: '
                      f'{list(terminating_pods.keys())}')
@@ -3037,11 +3041,35 @@ def _force_delete_pod(namespace: str, context: Optional[str],
         resource_name=pod_name)
 
 
-def _wait_for_pod_gone(namespace: str, context: Optional[str],
-                       pod_name: str) -> bool:
+def _pod_termination_grace(pod: Any) -> float:
+    """Seconds left for a terminating pod, or its grace before deletion."""
+    deadline = pod.metadata.deletion_timestamp
+    if deadline is not None:
+        remaining = deadline - datetime.datetime.now(datetime.timezone.utc)
+        return max(0, remaining.total_seconds())
+    return getattr(pod.spec, 'termination_grace_period_seconds', None) or 0
+
+
+def _kai_pod_grace(pod: Any) -> Optional[float]:
+    # Always preserve a deletion already in progress. Old pods without the
+    # new preStop hook still use the usual fast teardown if not yet deleting.
+    if pod.metadata.deletion_timestamp is not None:
+        return _pod_termination_grace(pod)
+    for container in getattr(pod.spec, 'containers', None) or []:
+        if (container.name == k8s_constants.RAY_NODE_CONTAINER_NAME and
+                container.lifecycle is not None and
+                container.lifecycle.pre_stop):
+            return _pod_termination_grace(pod)
+    return None
+
+
+def _wait_for_pod_gone(namespace: str,
+                       context: Optional[str],
+                       pod_name: str,
+                       timeout: float = _TIMEOUT_FOR_POD_TERMINATION) -> bool:
     """Polls until the pod object is gone. False if it is still there."""
     start_time = time.time()
-    while time.time() - start_time < _TIMEOUT_FOR_POD_TERMINATION:
+    while time.time() - start_time < timeout:
         try:
             kubernetes.core_api(context).read_namespaced_pod(
                 pod_name, namespace, _request_timeout=kubernetes.API_TIMEOUT)
@@ -3056,8 +3084,11 @@ def _wait_for_pod_gone(namespace: str, context: Optional[str],
     return False
 
 
-def _delete_pod(namespace: str, context: Optional[str], pod_name: str,
-                graceful: bool) -> None:
+def _delete_pod(namespace: str,
+                context: Optional[str],
+                pod_name: str,
+                graceful: bool,
+                timeout: float = _TIMEOUT_FOR_POD_TERMINATION) -> None:
     """Deletes a pod, optionally waiting for the kubelet to finish with it.
 
     A zero grace period removes the pod object from etcd immediately, without
@@ -3071,12 +3102,10 @@ def _delete_pod(namespace: str, context: Optional[str], pod_name: str,
     kubelet may still be unpreparing, which can strand device state on the node
     and leave claims allocated to a pod that no longer exists.
 
-    So for those pods, delete with the pod's own
-    ``terminationGracePeriodSeconds`` and wait for the object to disappear --
-    the kubelet only lets that happen once termination is complete. The wait is
-    bounded (and independent of ``terminationGracePeriodSeconds``) so that a
-    pod the container runtime cannot stop still cannot hang teardown: on
-    timeout we fall back to the force delete.
+    For these pods and KAI jobs, use the pod's deletion grace and wait for
+    the kubelet to finish. KAI pods may be checkpointing or running an
+    epilog during recovery; do not shorten their grace. On timeout, force
+    delete in case the kubelet cannot stop the pod.
     """
     if not graceful:
         _force_delete_pod(namespace, context, pod_name)
@@ -3090,11 +3119,11 @@ def _delete_pod(namespace: str, context: Optional[str], pod_name: str,
         resource_type='pod',
         resource_name=pod_name)
 
-    if _wait_for_pod_gone(namespace, context, pod_name):
+    if _wait_for_pod_gone(namespace, context, pod_name, timeout):
         return
 
     logger.warning(f'Pod {pod_name} did not finish terminating within '
-                   f'{_TIMEOUT_FOR_POD_TERMINATION}s. Force deleting it - '
+                   f'{timeout}s. Force deleting it - '
                    'devices held by the pod may have to be reclaimed by their '
                    'driver before they can be used again.')
     _force_delete_pod(namespace, context, pod_name)
@@ -3104,13 +3133,15 @@ def _terminate_node(namespace: str,
                     context: Optional[str],
                     pod_name: str,
                     is_head: bool = False,
-                    has_resource_claims: bool = False) -> None:
+                    has_resource_claims: bool = False,
+                    kai_grace: Optional[float] = None) -> None:
     """Terminate a pod and its associated services.
 
     Args:
         has_resource_claims: whether the pod requests DRA devices, in which
             case it is deleted gracefully rather than force deleted. See
             ``_delete_pod``.
+        kai_grace: KAI pod grace budget, or None for non-KAI pods.
     """
     logger.debug(f'terminate_instances: namespace: {namespace}, context: '
                  f'{context}, pod_name: {pod_name}, is_head: {is_head}')
@@ -3126,7 +3157,11 @@ def _terminate_node(namespace: str,
     # Note - delete pod after all other resources are deleted.
     # This is to ensure there are no leftover resources if this down is run
     # from within the pod, e.g., for autodown.
-    _delete_pod(namespace, context, pod_name, graceful=has_resource_claims)
+    _delete_pod(namespace,
+                context,
+                pod_name,
+                graceful=has_resource_claims or kai_grace is not None,
+                timeout=max(_TIMEOUT_FOR_POD_TERMINATION, kai_grace or 0))
 
 
 def _terminate_deployment(cluster_name: str, namespace: str,
@@ -3180,7 +3215,8 @@ def terminate_instances(
         _terminate_deployment(cluster_name_on_cloud, namespace, context)
         return
 
-    if worker_only and kai.uses_kai(provider_config):
+    uses_kai = kai.uses_kai(provider_config)
+    if worker_only and uses_kai:
         # Without this, KAI evicts the head as a gang below its minMember.
         kai.set_gang_size(context, namespace, cluster_name_on_cloud, 1)
 
@@ -3193,7 +3229,8 @@ def terminate_instances(
                         context,
                         pod_name,
                         is_head=_is_head(pod),
-                        has_resource_claims=_pod_has_resource_claims(pod))
+                        has_resource_claims=_pod_has_resource_claims(pod),
+                        kai_grace=_kai_pod_grace(pod) if uses_kai else None)
 
     # Run pod termination in parallel
     num_threads = max(1, min(_NUM_THREADS, len(pods)))
@@ -5333,6 +5370,12 @@ def query_instances(
         phase = pod.status.phase
         is_terminating = pod.metadata.deletion_timestamp is not None
         pod_status = status_map[phase]
+        if (is_terminating and phase == 'Running' and
+                kai.uses_kai(provider_config)):
+            # The holder can keep the phase Running after the trainer starts
+            # shutting down. This is an infrastructure loss, not a healthy
+            # cluster with a failed user task.
+            pod_status = status_lib.ClusterStatus.INIT
         reason = None
         if phase in ('Failed', 'Unknown') or is_terminating:
             reason = _get_pod_termination_reason(pod, cluster_name)

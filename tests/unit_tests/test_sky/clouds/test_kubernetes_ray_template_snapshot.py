@@ -78,6 +78,10 @@ import difflib
 import json
 import os
 from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
 import tempfile
 from typing import Any, Dict
 
@@ -628,12 +632,98 @@ def test_sriov_pod_is_coherent() -> None:
     assert '/dev/infiniband' not in mounts
 
 
-def _ray_node_env(case_name: str) -> Dict[str, Any]:
+def _ray_node_container(case_name: str) -> Dict[str, Any]:
     pod = yaml.safe_load(_render(_build_variables(
         case_name)))['available_node_types']['ray_head_default']['node_config']
-    container = next(
-        c for c in pod['spec']['containers'] if c['name'] == 'ray-node')
+    return next(c for c in pod['spec']['containers'] if c['name'] == 'ray-node')
+
+
+def _ray_node_env(case_name: str) -> Dict[str, Any]:
+    container = _ray_node_container(case_name)
     return {e['name']: e for e in container['env']}
+
+
+@pytest.mark.parametrize('active_trainer', [False, True])
+@pytest.mark.timeout(15)
+def test_kai_shutdown(tmp_path, active_trainer) -> None:
+    """Exercise the rendered trap with real signals and a synthetic procfs."""
+    container = _ray_node_container('kai')
+    script = container['args'][0]
+    start = script.index('terminate_tasks() {')
+    end = script.index('# Set -x', start)
+    procfs = tmp_path / 'proc'
+    procfs.mkdir()
+    trap = script[start:end].replace('/proc/', f'{shlex.quote(str(procfs))}/')
+    wait_loop = 'while true; do echo waiting; sleep 5 & wait $!; done'
+    arm = container['lifecycle']['preStop']['exec']['command']
+    env = dict(os.environ,
+               SKYPILOT_K8S_TERMINATION_FILE=str(tmp_path / 'terminating'))
+    checkpoint = tmp_path / 'checkpoint'
+    trainer_code = """
+import pathlib
+import signal
+import sys
+import time
+
+def on_term(*_):
+    print('TERM', flush=True)
+    while not pathlib.Path(sys.argv[1]).exists():
+        time.sleep(0.01)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+print('ready', flush=True)
+signal.pause()
+"""
+    processes = []
+    try:
+        for marked in ([False, True] if active_trainer else [False]):
+            proc = subprocess.Popen(
+                [sys.executable, '-c', trainer_code,
+                 str(checkpoint)],
+                stdout=subprocess.PIPE,
+                text=True,
+                start_new_session=True)
+            processes.append(proc)
+            assert proc.stdout is not None and proc.stdout.readline(
+            ) == 'ready\n'
+            entry = procfs / str(proc.pid)
+            entry.mkdir()
+            (entry / 'stat').write_text(
+                f'{proc.pid} (trainer) S 1 {proc.pid} 0\n', encoding='utf-8')
+            prefix = b'' if marked else b'UNRELATED='
+            (entry / 'environ').write_bytes(prefix +
+                                            b'SKYPILOT_K8S_TASK_GROUP=1\0')
+
+        bootstrap = subprocess.Popen(['bash', '-c', trap + wait_loop],
+                                     env=env,
+                                     stdout=subprocess.PIPE,
+                                     text=True,
+                                     start_new_session=True)
+        processes.append(bootstrap)
+        assert bootstrap.stdout is not None
+        assert bootstrap.stdout.readline() == 'waiting\n'
+        bootstrap.terminate()
+        assert bootstrap.stdout.readline() == 'waiting\n'
+
+        subprocess.run(arm, env=env, check=True, timeout=3)
+        bootstrap.terminate()
+        if active_trainer:
+            assert proc.stdout.readline() == 'TERM\n'
+            assert bootstrap.poll() is None
+            checkpoint.touch()
+            assert proc.wait(timeout=3) == 0
+        assert bootstrap.wait(timeout=3) == 143
+        assert processes[0].poll() is None  # Unmarked group survived.
+    finally:
+        for proc in processes:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=3)
+            assert proc.stdout is not None
+            proc.stdout.close()
 
 
 def test_tpu_pod_sets_tpu_name_from_pod_name() -> None:

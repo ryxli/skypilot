@@ -489,18 +489,37 @@ def run_bash_command_with_log(bash_command: str,
         script_path = fp.name
 
         # Need this `-i` option to make sure `source ~/.bashrc` work.
-        inner_command = f'/bin/bash -i {script_path}'
-        if forward_sigterm:
+        inner_command = f'/bin/bash -i {shlex.quote(script_path)}'
+        task_env = None
+        termination_file = (os.environ.get('SKYPILOT_K8S_TERMINATION_FILE')
+                            if with_ray else None)
+        if termination_file:
+            # Mark the session leader before it checks for shutdown. Keep the
+            # shell as leader so the task watchdog doesn't kill a checkpoint
+            # in progress when TERM reaches the whole group.
+            task_env = dict(os.environ, SKYPILOT_K8S_TASK_GROUP='1')
+            inner_command = (
+                'trap : TERM; '
+                f'[ ! -e {shlex.quote(termination_file)} ] || exit 143; '
+                f'{inner_command}; exit $?')
+        elif forward_sigterm:
             # Keep the script's exit code when TERM reaches the whole group.
             inner_command = f'exec {inner_command}'
 
-        return run_with_log(inner_command,
-                            log_path,
-                            stream_logs=stream_logs,
-                            with_ray=with_ray,
-                            streaming_prefix=streaming_prefix,
-                            forward_sigterm=forward_sigterm,
-                            shell=True)
+        return_code = run_with_log(inner_command,
+                                   log_path,
+                                   stream_logs=stream_logs,
+                                   with_ray=with_ray,
+                                   streaming_prefix=streaming_prefix,
+                                   forward_sigterm=forward_sigterm,
+                                   shell=True,
+                                   env=task_env)
+        # Even if the checkpoint handler exits 0, do not let Ray report
+        # success (or cancel peer tasks on failure) during pod shutdown.
+        # The pod's exit and Kubernetes status drive managed-job recovery.
+        while termination_file and os.path.exists(termination_file):
+            time.sleep(1)
+        return return_code
 
 def run_bash_command_with_log_and_return_pid(
         bash_command: str,

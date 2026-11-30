@@ -10,6 +10,9 @@ from kubernetes.client import V1ContainerState
 from kubernetes.client import V1ContainerStateRunning
 from kubernetes.client import V1ContainerStateTerminated
 from kubernetes.client import V1ContainerStatus
+from kubernetes.client import V1ExecAction
+from kubernetes.client import V1Lifecycle
+from kubernetes.client import V1LifecycleHandler
 from kubernetes.client import V1ObjectMeta
 from kubernetes.client import V1Pod
 from kubernetes.client import V1PodSchedulingGate
@@ -26,6 +29,7 @@ from sky.provision.kubernetes import instance
 from sky.provision.kubernetes import kai
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import common_utils
+from sky.utils import status_lib
 
 CONTEXT = 'ctx'
 NAMESPACE = 'ns'
@@ -434,6 +438,53 @@ def test_worker_only_termination_shrinks_the_gang_first(cluster, monkeypatch):
     assert [call[0] for call in cluster.calls] == ['patch', 'terminate']
     assert cluster.calls[1] == ('terminate', 'worker')
     assert cluster.pod_groups[CLUSTER]['spec']['minMember'] == 1
+
+
+def test_query_kai_pod_terminating_is_not_up(monkeypatch):
+    pod = V1Pod(metadata=V1ObjectMeta(name=CLUSTER,
+                                      deletion_timestamp=datetime.datetime.now(
+                                          datetime.timezone.utc)),
+                status=V1PodStatus(phase='Running'))
+    monkeypatch.setattr(instance, 'list_namespaced_pod',
+                        lambda *args, **kwargs: [pod])
+    monkeypatch.setattr(instance, '_get_pod_termination_reason',
+                        lambda *args: 'Preempted')
+    monkeypatch.setattr(instance, '_reason_lacks_specific_cause',
+                        lambda *args: False)
+
+    result = instance.query_instances(CLUSTER, CLUSTER, {
+        **PROVIDER_CONFIG, 'context': CONTEXT,
+        'namespace': NAMESPACE
+    })
+    assert result == {CLUSTER: (status_lib.ClusterStatus.INIT, 'Preempted')}
+
+
+def test_terminate_kai_pod_keeps_its_admitted_grace(cluster, monkeypatch):
+    pre_stop = V1LifecycleHandler(_exec=V1ExecAction(command=['true']))
+    cluster.live_pods = {
+        CLUSTER: V1Pod(metadata=V1ObjectMeta(name=CLUSTER,
+                                             labels={'ray-node-type': 'head'}),
+                       spec=V1PodSpec(containers=[
+                           V1Container(name='ray-node',
+                                       lifecycle=V1Lifecycle(pre_stop=pre_stop))
+                       ],
+                                      termination_grace_period_seconds=720))
+    }
+    monkeypatch.setattr(instance, 'is_high_availability_cluster_by_kubectl',
+                        lambda *args: False)
+    monkeypatch.setattr(instance, '_delete_services',
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(instance, '_delete_cluster_services',
+                        lambda *args: None)
+    calls = []
+    monkeypatch.setattr(instance, '_delete_pod',
+                        lambda *args, **kwargs: calls.append(kwargs))
+
+    instance.terminate_instances(CLUSTER, {
+        **PROVIDER_CONFIG, 'context': CONTEXT,
+        'namespace': NAMESPACE
+    })
+    assert calls == [{'graceful': True, 'timeout': 720}]
 
 
 class CheckReturned(Exception):

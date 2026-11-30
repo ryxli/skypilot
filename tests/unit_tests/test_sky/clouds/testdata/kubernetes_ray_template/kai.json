@@ -29,6 +29,10 @@
               "command": "<omitted>",
               "env": [
                 {
+                  "name": "SKYPILOT_K8S_TERMINATION_FILE",
+                  "value": "/tmp/skypilot-pod-terminating"
+                },
+                {
                   "name": "SKYPILOT_RAY_NODE_IP",
                   "valueFrom": {
                     "fieldRef": {
@@ -77,6 +81,13 @@
               ],
               "image": "us-docker.pkg.dev/skypilot-oss/skypilot/skypilot:latest",
               "imagePullPolicy": "Always",
+              "lifecycle": {
+                "preStop": {
+                  "exec": {
+                    "command": "<omitted>"
+                  }
+                }
+              },
               "name": "ray-node",
               "ports": [
                 {
