@@ -21,10 +21,15 @@ Target surface:
 These tests intentionally fail on master until PR1's implementation
 commits land.
 """
+import contextlib
+import os
+import signal
+import subprocess
 import threading
 
 import pytest
 
+import sky
 from sky.clouds import kubernetes as k8s_cloud
 from sky.resources import Resources
 from sky.skylet import constants
@@ -1779,3 +1784,37 @@ def test_kubernetes_cap_splits_multi_event_preemption_entry():
         f'After split, the non-preemption entry must not also contain '
         f'preemption (would double-fire on preemption). Got events: '
         f"{stop_entries[0]['events']!r}.")
+
+
+@pytest.mark.parametrize('claim,exits', [(None, False), ('down', False),
+                                         ('preemption', True)])
+def test_k8s_pod_exits_on_sigterm_only_after_preemption_claim(
+        tmp_path, claim, exits):
+    """The pod's PID 1 keeps ignoring SIGTERM unless preemption hooks ran."""
+    template = os.path.join(os.path.dirname(sky.__file__), 'templates',
+                            'kubernetes-ray.yml.j2')
+    with open(template, 'r', encoding='utf-8') as f:
+        traps = [l.strip() for l in f if l.strip().startswith('trap ')]
+    if claim is not None:
+        (tmp_path / '.sky' / 'hooks').mkdir(parents=True)
+        (tmp_path / '.sky' / 'hooks' / '.teardown_claim').write_text(claim)
+    script = '\n'.join(
+        traps + ['echo ready', 'while true; do sleep infinity & wait $!; done'])
+    proc = subprocess.Popen(['bash', '-c', script],
+                            env={
+                                **os.environ, 'HOME': str(tmp_path)
+                            },
+                            stdout=subprocess.PIPE,
+                            start_new_session=True)
+    try:
+        assert proc.stdout.readline() == b'ready\n'
+        proc.send_signal(signal.SIGTERM)
+        if exits:
+            assert proc.wait(timeout=10) == 143
+        else:
+            with pytest.raises(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
+    finally:
+        # The group is already gone if the shell exited with no child left.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
