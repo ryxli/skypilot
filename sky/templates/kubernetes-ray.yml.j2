@@ -1929,7 +1929,12 @@ available_node_types:
 
               # SIGTERM keep-alive: trap ignores TERM/INT so wait is not interrupted;
               # log_tail streams task logs; sleep loop keeps the pod alive until killed.
-              trap : TERM INT
+              # Exception: once the skylet has claimed a preemption teardown
+              # (preStop above), its hooks are done by the time kubelet sends
+              # TERM here, so exit instead of holding the pod's resources for
+              # the rest of terminationGracePeriodSeconds.
+              trap '[ "$(cat ~/.sky/hooks/.teardown_claim 2>/dev/null)" != preemption ] || exit 143' TERM
+              trap : INT
               log_tail &
               while true; do sleep infinity & wait $!; done
 
