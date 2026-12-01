@@ -1278,18 +1278,19 @@ def override_skypilot_config(
             (cloud_name, 'ssh_proxy_command'), default_value=None):
             disallowed_diff_keys.append(f'{cloud_name}.ssh_proxy_command')
     if not from_loopback:
-        # The per-context form of ('kubernetes', 'auto_mounts') above.
+        # Strip the per-context forms of the protected Kubernetes settings.
         context_configs = override_configs.get_nested(
             ('kubernetes', 'context_configs'), default_value=None)
         if not isinstance(context_configs, dict):
             # Malformed; the schema check below reports it.
             context_configs = {}
         for context_name in context_configs:
-            key = ('kubernetes', 'context_configs', context_name, 'auto_mounts')
-            value = override_configs.pop_nested(key, default_value=None)
-            if (value is not None and value != original_config.get_nested(
-                    key, default_value=None)):
-                disallowed_diff_keys.append('.'.join(key))
+            for field in ('auto_mounts', 'namespace'):
+                key = ('kubernetes', 'context_configs', context_name, field)
+                value = override_configs.pop_nested(key, default_value=None)
+                if (value is not None and value != original_config.get_nested(
+                        key, default_value=None)):
+                    disallowed_diff_keys.append('.'.join(key))
     # Only warn if there is a diff in disallowed override keys, as the client
     # use the same config file when connecting to a local server.
     if disallowed_diff_keys:

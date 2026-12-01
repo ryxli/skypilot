@@ -335,6 +335,36 @@ class TestConcurrentRequests:
 _NESTED = {'kubernetes': {'autoscaler': 'gke'}}
 
 
+def test_remote_config_cannot_change_kubernetes_namespace(env):
+    env.configure({},
+                  extra={
+                      'kubernetes': {
+                          'namespace': 'research',
+                          'context_configs': {
+                              'ctx1': {
+                                  'namespace': 'research-default'
+                              }
+                          },
+                      }
+                  })
+    with skypilot_config.override_skypilot_config(
+        {
+            'kubernetes': {
+                'namespace': 'research-other',
+                'context_configs': {
+                    'ctx1': {
+                        'namespace': 'research-other'
+                    }
+                },
+            }
+        },
+            from_loopback=False):
+        assert skypilot_config.get_effective_namespace(
+            'kubernetes', region='ctx1') == 'research-default'
+        assert skypilot_config.get_effective_namespace(
+            'kubernetes', region='ctx2') == 'research'
+
+
 def _request(override: Dict[str, Any], request_id: str = 'request-id'):
     """A launch by alice, run on this thread (unlike `_Env.validate`)."""
     body = payloads.RequestBody(env_vars={
