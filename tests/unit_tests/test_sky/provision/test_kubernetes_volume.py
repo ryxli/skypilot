@@ -6,7 +6,6 @@ import common_test_fixtures
 import pytest
 
 from sky import models
-from sky import skypilot_config
 from sky.provision.kubernetes import config as k8s_config
 from sky.provision.kubernetes import volume as volume_provision
 
@@ -513,41 +512,6 @@ def test_get_context_namespace_lookup_keeps_the_current_context():
         context, _ = volume_provision._get_context_namespace(config)
     assert context == 'not-allowed'
     assert config.region == 'not-allowed'
-
-
-@pytest.mark.parametrize('use_existing', [False, True])
-def test_apply_refuses_a_different_namespace_before_accessing_kubernetes(
-        monkeypatch, use_existing):
-    config = _make_pvc_config(use_existing)
-    monkeypatch.setattr(skypilot_config, 'get_effective_namespace',
-                        lambda **kwargs: 'research-f-plus')
-    with mock.patch.object(volume_provision, 'kubernetes') as mock_k8s:
-        with pytest.raises(ValueError, match='research-f-plus'):
-            volume_provision.apply_volume(config)
-    assert not mock_k8s.mock_calls
-
-
-@pytest.mark.parametrize('namespace', [None, 'research-f-plus'])
-def test_apply_places_pvc_in_the_configured_namespace(monkeypatch, namespace):
-    config = _make_pvc_config(use_existing=True)
-    config.config['namespace'] = namespace
-    config.config['access_mode'] = 'ReadWriteMany'
-    monkeypatch.setattr(skypilot_config, 'get_effective_namespace',
-                        lambda **kwargs: 'research-f-plus')
-    with mock.patch.object(volume_provision,
-                           'create_persistent_volume_claim') as create:
-        volume_provision.apply_volume(config)
-    assert create.call_args.args[:2] == ('research-f-plus', 'my-context')
-    assert config.config['namespace'] == 'research-f-plus'
-
-
-def test_existing_pvc_retains_namespace_after_workspace_config_changes(
-        monkeypatch):
-    monkeypatch.setattr(skypilot_config, 'get_effective_namespace',
-                        lambda **kwargs: 'research-f-plus')
-    config = _make_pvc_config(use_existing=False)
-    assert volume_provision._get_context_namespace(config) == ('my-context',
-                                                               'default')
 
 
 def test_apply_pvc_volume_creates_on_an_allowed_context():

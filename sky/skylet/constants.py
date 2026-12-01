@@ -782,7 +782,6 @@ SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
 # set by the server, not by a remote client.
 REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     ('kubernetes', 'allowed_contexts'),
-    ('kubernetes', 'namespace'),
     # Auto-mounts attach volumes without checking who may use them, so only
     # the server's own entries count. Per-context entries are stripped in
     # `override_skypilot_config`.

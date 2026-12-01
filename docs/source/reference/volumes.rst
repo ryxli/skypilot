@@ -166,9 +166,7 @@ Persistent volumes are created and managed independently using the ``sky volumes
 
 .. note::
 
-  Users with access to a workspace can mount its persistent volumes.
-  When the workspace has a Kubernetes namespace configured, new or imported PVCs use that namespace.
-  Omit ``config.namespace`` or set it to the configured namespace.
+  Persistent volumes are shared across users on a SkyPilot API server. A user can mount volumes created by other users. This is useful for sharing caches and data across users.
 
 **Volume YAML configuration options:**
 
@@ -186,7 +184,7 @@ Persistent volumes are created and managed independently using the ``sky volumes
 
   # Optional: additional configuration
   config:
-    # namespace: default  # Omit to use the workspace namespace.
+    namespace: default
     storage_class_name: csi-mounted-fs-path-sc
     access_mode: ReadWriteMany  # Required for multi-node clusters
 
