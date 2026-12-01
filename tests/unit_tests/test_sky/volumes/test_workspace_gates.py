@@ -410,6 +410,35 @@ def test_validate_checks_infra_in_the_requesters_workspace(
     assert events[:2] == ['enter', ('check', 'kubernetes', region)]
 
 
+def test_validate_refuses_pvc_namespace_outside_workspace(monkeypatch):
+
+    @contextlib.contextmanager
+    def requester_env(*args, **kwargs):
+        with mock.patch.object(skypilot_config,
+                               'get_effective_namespace',
+                               return_value='research-f-plus'):
+            yield
+
+    monkeypatch.setattr(executor, 'stamp_request_body', mock.MagicMock())
+    monkeypatch.setattr(executor, 'override_request_env_and_config',
+                        requester_env)
+    monkeypatch.setattr(core, 'check_volume_infra_allowed', mock.MagicMock())
+    with _request_state(_ALICE):
+        response = _volumes_client().post(
+            '/volumes/validate',
+            json={
+                'name': 'vol',
+                'volume_type': 'k8s-pvc',
+                'infra': 'k8s/ctx1',
+                'use_existing': True,
+                'config': {
+                    'namespace': 'research-default'
+                },
+            })
+    assert response.status_code == 400
+    assert 'research-f-plus' in response.json()['detail']['message']
+
+
 def test_validate_does_not_hold_an_existing_volume_to_current_infra(
         monkeypatch):
     """Re-applying is a no-op in /volumes/apply even if the context was

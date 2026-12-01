@@ -11,6 +11,7 @@ from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import sky_logging
+from sky.provision.kubernetes import volume as kubernetes_volume
 from sky.server.requests import executor
 from sky.server.requests import payloads
 from sky.server.requests import request_names
@@ -186,6 +187,9 @@ async def volume_validate(
             if (volume.cloud is not None and
                     global_user_state.get_volume_by_name(volume.name) is None):
                 core.check_volume_infra_allowed(volume.cloud, volume.region)
+                if volume.type == volume_utils.VolumeType.PVC.value:
+                    kubernetes_volume.resolve_pvc_placement(
+                        volume.region, volume.config.get('namespace'))
 
     with _volume_errors_as_400():
         context.initialize()

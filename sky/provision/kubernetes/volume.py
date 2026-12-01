@@ -9,6 +9,7 @@ from sky import clouds
 from sky import global_user_state
 from sky import models
 from sky import sky_logging
+from sky import skypilot_config
 from sky.adaptors import kubernetes
 from sky.provision import constants
 from sky.provision.kubernetes import api_errors
@@ -168,6 +169,24 @@ def _resolve_context_for_new_volume() -> Optional[str]:
     return context
 
 
+def resolve_pvc_placement(
+        context: Optional[str],
+        namespace: Optional[str]) -> Tuple[Optional[str], str]:
+    """Resolve placement for a new PVC or registration in this workspace."""
+    if context is None:
+        context = _resolve_context_for_new_volume()
+    if namespace is None:
+        return context, kubernetes_utils.get_namespace(context=context)
+    configured_namespace = skypilot_config.get_effective_namespace(
+        cloud='kubernetes', region=context)
+    if configured_namespace is not None and namespace != configured_namespace:
+        raise ValueError(
+            f'PVC namespace {namespace!r} does not match the namespace '
+            f'{configured_namespace!r} configured for the active workspace '
+            f'on Kubernetes context {context!r}.')
+    return context, namespace
+
+
 def _get_context_namespace(config: models.VolumeConfig,
                            creating: bool = False) -> Tuple[Optional[str], str]:
     """Gets the context and namespace of a volume.
@@ -186,16 +205,17 @@ def _get_context_namespace(config: models.VolumeConfig,
     kubeconfig and no in-cluster auth); the K8s adaptor treats that as "use
     whatever config loading finds", which is the pre-existing behavior.
     """
-    if config.region is None:
-        context = (_resolve_context_for_new_volume() if creating else
-                   kubernetes_utils.get_current_kube_config_context_name())
-        config.region = context
-    else:
-        context = config.region
+    context = config.region
     namespace = config.config.get('namespace')
-    if namespace is None:
-        namespace = kubernetes_utils.get_namespace(context=context)
-        config.config['namespace'] = namespace
+    if creating:
+        context, namespace = resolve_pvc_placement(context, namespace)
+    else:
+        if context is None:
+            context = kubernetes_utils.get_current_kube_config_context_name()
+        if namespace is None:
+            namespace = kubernetes_utils.get_namespace(context=context)
+    config.region = context
+    config.config['namespace'] = namespace
     return context, namespace
 
 
