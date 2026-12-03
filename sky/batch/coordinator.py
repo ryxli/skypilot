@@ -25,8 +25,6 @@ import contextvars
 import json
 import logging
 import os
-import signal
-import sys
 import textwrap
 import threading
 import time
@@ -187,9 +185,6 @@ class BatchCoordinator:
         # Cancellation flag for inline (controller) mode.
         self._cancelled = False
 
-        # Register SIGTERM handler for graceful cancellation.
-        signal.signal(signal.SIGTERM, self._handle_sigterm)
-
     # ------------------------------------------------------------------
     # Main entry point
     # ------------------------------------------------------------------
@@ -200,9 +195,7 @@ class BatchCoordinator:
             logger.info(f'managed_job_id={self._managed_job_id}')
             self._resolve_formats()
 
-            if self._is_resume:
-                self._resume_from_db()
-            else:
+            if not (self._is_resume and self._resume_from_db()):
                 self._count_and_split()
                 if not self.batches:
                     logger.info('No items in dataset — nothing to do.')
@@ -224,16 +217,6 @@ class BatchCoordinator:
         except Exception:
             self._print_partial_results_instructions()
             raise
-
-    # ------------------------------------------------------------------
-    # SIGTERM handler (sky jobs cancel)
-    # ------------------------------------------------------------------
-
-    def _handle_sigterm(self, signum, frame) -> None:  # pylint: disable=unused-argument
-        """Graceful shutdown on ``sky jobs cancel``."""
-        logger.info('Received SIGTERM — shutting down workers...')
-        self.cancel()
-        sys.exit(1)
 
     def cancel(self) -> None:
         """Cancel the coordinator and shut down active workers.
@@ -289,18 +272,24 @@ class BatchCoordinator:
         managed_job_state.save_batch_states(self._managed_job_id, self.batches)
         logger.info(f'Saved {len(self.batches)} batch records to DB')
 
-    def _resume_from_db(self) -> None:
+    def _resume_from_db(self) -> bool:
         """Restore coordinator state from DB after a controller crash.
 
         Resets any DISPATCHED (in-flight) batches back to PENDING, then
         rebuilds in-memory state from the persisted records.
+
+        Returns:
+            False if the job has no batch records to resume from.
         """
         managed_job_state.reset_dispatched_batches(self._managed_job_id)
         records = managed_job_state.get_batch_states(self._managed_job_id)
         if not records:
-            raise RuntimeError(
-                f'No batch records found for job {self._managed_job_id} '
-                'during resume. The job may need to be re-submitted.')
+            # The batches are saved in one transaction before any is
+            # dispatched, so the previous controller stopped before
+            # dispatching anything (e.g. while counting the dataset).
+            logger.info(f'No batch records for job {self._managed_job_id}; '
+                        'starting it from the beginning.')
+            return False
 
         self.batches = []
         self.pending_batches = collections.deque()
@@ -327,6 +316,7 @@ class BatchCoordinator:
         logger.info(f'BATCH_RESUME total={len(self.batches)} '
                     f'completed={self.completed_count} '
                     f'pending={len(self.pending_batches)}')
+        return True
 
     def _shutdown_stale_workers(self) -> None:
         """Shut down any stale worker services on discovered workers.
@@ -756,7 +746,9 @@ class BatchCoordinator:
                 self._worker_dispatch_loop(cname)
             except Exception as e:  # pylint: disable=broad-except
                 logger.error(f'Worker thread for {cname} failed: {e}')
-                errors.append(e)
+                with self._active_workers_lock:
+                    if not errors:
+                        errors.append(e)
 
         def _start_worker_thread(cluster_name: str) -> None:
             # Each thread needs its own context copy so that the log
@@ -776,6 +768,7 @@ class BatchCoordinator:
 
         # Monitor until all batches complete, periodically discovering
         # new workers and spawning threads for them.
+        replacement_deadline: Optional[float] = None
         while not self._cancelled:
             if self.completed_count >= len(self.batches):
                 break
@@ -786,8 +779,22 @@ class BatchCoordinator:
                 # No threads running and no pending work — done.
                 break
 
+            with self._active_workers_lock:
+                has_worker_service = bool(self._active_workers)
+            if has_worker_service:
+                replacement_deadline = None
+            elif replacement_deadline is None:
+                logger.info('No workers available; waiting for replacements')
+                replacement_deadline = (time.monotonic() +
+                                        constants.WORKER_DISCOVERY_TIMEOUT)
+            elif time.monotonic() >= replacement_deadline:
+                if not alive:
+                    break
+                # Let an outstanding startup finish; don't launch more.
+                time.sleep(10)
+                continue
+
             # Re-discover workers and start threads for idle ones.
-            started_new = False
             try:
                 current_workers = self._get_ready_workers()
                 for w in current_workers:
@@ -800,14 +807,8 @@ class BatchCoordinator:
                         except Exception:  # pylint: disable=broad-except
                             pass
                         _start_worker_thread(w)
-                        started_new = True
             except Exception:  # pylint: disable=broad-except
                 pass
-
-            # If all threads are dead, work remains, and we couldn't
-            # start any new threads, there's nothing more we can do.
-            if not alive and self.pending_batches and not started_new:
-                break
 
             time.sleep(10)
 
