@@ -781,6 +781,7 @@ class BatchCoordinator:
 
         # Monitor until all batches complete, periodically discovering
         # new workers and spawning threads for them.
+        replacement_deadline: Optional[float] = None
         while not self._cancelled:
             if self.completed_count >= len(self.batches):
                 break
@@ -809,9 +810,13 @@ class BatchCoordinator:
             except Exception:  # pylint: disable=broad-except
                 pass
 
-            # If all threads are dead, work remains, and we couldn't
-            # start any new threads, there's nothing more we can do.
-            if not alive and self.pending_batches and not started_new:
+            if alive or started_new:
+                replacement_deadline = None
+            elif replacement_deadline is None:
+                logger.info('No workers available; waiting for replacements')
+                replacement_deadline = (time.monotonic() +
+                                        constants.WORKER_DISCOVERY_TIMEOUT)
+            elif time.monotonic() >= replacement_deadline:
                 break
 
             time.sleep(10)
