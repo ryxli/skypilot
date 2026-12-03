@@ -121,3 +121,46 @@ def test_resume_with_batch_records_continues_from_them(monkeypatch,
     assert coordinator.batches == [[0, 1], [2, 3]]
     assert coordinator.pending_batches == collections.deque([1])
     coordinator._dispatch_all.assert_called_once_with()  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize('replacement', [False, True])
+def test_stale_ready_worker_does_not_renew_replacement_wait(
+        monkeypatch, coordinator, replacement):
+    clock = [0]
+    coordinator.batches = [[0], [1]]
+    coordinator.completed_count = 1
+    coordinator.pending_batches = collections.deque([1])
+    coordinator._workers = ['gone']
+
+    def run_worker(name):
+        if name == 'gone':
+            raise RuntimeError(f'worker missing at {clock[0]}')
+        assert coordinator.pending_batches.popleft() == 1
+        coordinator.completed_count += 1
+
+    def thread(*, target, args, daemon):
+        return mock.Mock(start=lambda: target(*args), is_alive=lambda: False)
+
+    def sleep(seconds):
+        clock[0] += seconds
+        assert clock[0] <= 30, 'dead worker restarted the discovery timer'
+
+    monkeypatch.setattr(coordinator_lib.threading, 'Thread', thread)
+    monkeypatch.setattr(coordinator_lib.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(coordinator_lib.time, 'sleep', sleep)
+    monkeypatch.setattr(coordinator_lib.constants, 'WORKER_DISCOVERY_TIMEOUT',
+                        30)
+    monkeypatch.setattr(coordinator, '_worker_dispatch_loop', run_worker)
+    monkeypatch.setattr(coordinator, '_shutdown_worker', mock.Mock())
+    monkeypatch.setattr(
+        coordinator, '_get_ready_workers', lambda: ['new']
+        if replacement and clock[0] >= 20 else ['gone'])
+
+    dispatch = coordinator_lib.BatchCoordinator._dispatch_all
+    if replacement:
+        dispatch(coordinator)
+        assert coordinator.completed_count == 2
+    else:
+        with pytest.raises(RuntimeError, match='worker missing at 0'):
+            dispatch(coordinator)
+        assert clock[0] == 30

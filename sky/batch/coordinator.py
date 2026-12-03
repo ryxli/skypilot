@@ -746,7 +746,9 @@ class BatchCoordinator:
                 self._worker_dispatch_loop(cname)
             except Exception as e:  # pylint: disable=broad-except
                 logger.error(f'Worker thread for {cname} failed: {e}')
-                errors.append(e)
+                with self._active_workers_lock:
+                    if not errors:
+                        errors.append(e)
 
         def _start_worker_thread(cluster_name: str) -> None:
             # Each thread needs its own context copy so that the log
@@ -766,6 +768,7 @@ class BatchCoordinator:
 
         # Monitor until all batches complete, periodically discovering
         # new workers and spawning threads for them.
+        replacement_deadline: Optional[float] = None
         while not self._cancelled:
             if self.completed_count >= len(self.batches):
                 break
@@ -776,8 +779,22 @@ class BatchCoordinator:
                 # No threads running and no pending work — done.
                 break
 
+            with self._active_workers_lock:
+                has_worker_service = bool(self._active_workers)
+            if has_worker_service:
+                replacement_deadline = None
+            elif replacement_deadline is None:
+                logger.info('No workers available; waiting for replacements')
+                replacement_deadline = (time.monotonic() +
+                                        constants.WORKER_DISCOVERY_TIMEOUT)
+            elif time.monotonic() >= replacement_deadline:
+                if not alive:
+                    break
+                # Let an outstanding startup finish; don't launch more.
+                time.sleep(10)
+                continue
+
             # Re-discover workers and start threads for idle ones.
-            started_new = False
             try:
                 current_workers = self._get_ready_workers()
                 for w in current_workers:
@@ -790,14 +807,8 @@ class BatchCoordinator:
                         except Exception:  # pylint: disable=broad-except
                             pass
                         _start_worker_thread(w)
-                        started_new = True
             except Exception:  # pylint: disable=broad-except
                 pass
-
-            # If all threads are dead, work remains, and we couldn't
-            # start any new threads, there's nothing more we can do.
-            if not alive and self.pending_batches and not started_new:
-                break
 
             time.sleep(10)
 
