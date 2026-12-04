@@ -368,7 +368,7 @@ def _queued_pod_group(context: Optional[str], namespace: str,
     None if the PodGroup is gone, KAI scheduled the gang, or KAI has not
     evaluated it yet.
     """
-    pod_group = _get_pod_group(context, namespace, name)
+    pod_group = _get_pod_group(context, namespace, name, reads.FRESH)
     if pod_group is None or not _queued_reasons(pod_group):
         return None
     return pod_group

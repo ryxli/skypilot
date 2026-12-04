@@ -469,7 +469,7 @@ def _wait_for_pods_to_schedule(monkeypatch,
         status=V1PodStatus(phase='Pending'),
     )
     monkeypatch.setattr(
-        instance.kubernetes, 'core_api', lambda context: SimpleNamespace(
+        reads, 'core_api', lambda context, *, consistency: SimpleNamespace(
             list_namespaced_pod=lambda *a, **k: SimpleNamespace(items=[pod])))
     monkeypatch.setattr(
         global_user_state, 'add_cluster_event',
