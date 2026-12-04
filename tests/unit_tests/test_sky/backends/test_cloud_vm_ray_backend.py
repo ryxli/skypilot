@@ -981,6 +981,42 @@ class TestSkyletPort:
         assert dialed[0][1] == 29070
 
 
+class TestLegacyCancelJobs:
+    """Legacy cancellation keeps both output streams in failure diagnostics."""
+
+    @pytest.mark.parametrize('stdout', ['', 'partial cancellation output\n'])
+    def test_failure_includes_stderr(self, stdout):
+        backend = cloud_vm_ray_backend.CloudVmRayBackend()
+        handle = MagicMock(cluster_name='test-cluster',
+                           is_grpc_enabled_with_flag=False)
+        stderr = 'worker connection failed'
+        with patch.object(backend, 'run_on_head',
+                          return_value=(1, stdout, stderr)) as run, \
+             patch.object(cloud_vm_ray_backend.message_utils,
+                          'decode_payload') as decode:
+            with pytest.raises(exceptions.CommandError) as exc_info:
+                backend.cancel_jobs(handle, [1])
+
+        assert exc_info.value.detailed_reason == stdout + stderr
+        run.assert_called_once()
+        decode.assert_not_called()
+
+    def test_success_decodes_stdout_only(self):
+        backend = cloud_vm_ray_backend.CloudVmRayBackend()
+        handle = MagicMock(cluster_name='test-cluster',
+                           is_grpc_enabled_with_flag=False)
+        stdout = cloud_vm_ray_backend.message_utils.encode_payload([1])
+        with patch.object(backend, 'run_on_head',
+                          return_value=(0, stdout, 'unrelated warning')) as run, \
+             patch.object(cloud_vm_ray_backend.message_utils, 'decode_payload',
+                          wraps=cloud_vm_ray_backend.message_utils.decode_payload
+                         ) as decode:
+            backend.cancel_jobs(handle, [1])
+
+        run.assert_called_once()
+        decode.assert_called_once_with(stdout)
+
+
 class TestProvisionExistingClusterError:
     """A provisioning error on an existing cluster reaches the user."""
 
@@ -1041,6 +1077,73 @@ class TestProvisionExistingClusterError:
             self._provision(status, **error)
         assert e.value.no_failover
         assert message in str(e.value)
+
+    def test_cancelled_provision_stops_failover_with_history(self):
+        cancelled = exceptions.ProvisionCancelledError(
+            'Slurm job 1 was CANCELLED by 1015 outside SkyPilot.')
+
+        with pytest.raises(exceptions.ResourcesUnavailableError) as exc_info:
+            self._provision(None, retry_zones_error=cancelled)
+
+        error = exc_info.value
+        assert error.no_failover
+        assert error.failover_history == [cancelled]
+        assert error.__cause__ is cancelled
+
+    def test_unsupported_provision_tries_next_candidate(self):
+        provisioner = object.__new__(cloud_vm_ray_backend.RetryingVmProvisioner)
+        first = MagicMock()
+        setattr(first, 'assert_launchable', lambda: first)
+        second = MagicMock()
+        setattr(second, 'assert_launchable', lambda: second)
+        test_task = MagicMock()
+        test_task.is_controller_task.return_value = False
+        test_task.best_resources = None
+        dag = MagicMock()
+        dag.tasks = [test_task]
+        provisioner._dag = dag  # pylint: disable=protected-access
+        provisioner._optimize_target = MagicMock()  # pylint: disable=protected-access
+        provisioner._requested_features = set()  # pylint: disable=protected-access
+        provisioner._blocked_resources = set()  # pylint: disable=protected-access
+        provisioner._is_launched_by_jobs_controller = False  # pylint: disable=protected-access
+        provisioner.log_dir = '/tmp'
+        provisioner._retry_zones = MagicMock(  # pylint: disable=protected-access
+            side_effect=[
+                exceptions.ProvisionUnsupportedError('unsupported shape'),
+                {
+                    'cluster_name': 'c1'
+                },
+            ])
+        config = cloud_vm_ray_backend.RetryingVmProvisioner.ToProvisionConfig(
+            'c1',
+            first,
+            1,
+            None,
+            MagicMock(),
+            prev_cluster_ever_up=False,
+            prev_config_hash=None)
+
+        def optimize(*args, **kwargs):
+            del args, kwargs
+            test_task.best_resources = second
+            return dag
+
+        with patch.object(cloud_vm_ray_backend.optimizer.Optimizer,
+                          'optimize',
+                          side_effect=optimize) as optimize_mock:
+            result = provisioner.provision_with_retries(
+                test_task,
+                config,
+                dryrun=False,
+                stream_logs=False,
+                skip_unnecessary_provisioning=False)
+
+        assert result == {'cluster_name': 'c1'}
+        optimize_mock.assert_called_once()
+        retried_resources = [
+            call.args[0] for call in provisioner._retry_zones.call_args_list
+        ]
+        assert retried_resources == [first, second]
 
     @pytest.mark.parametrize('error,message', _ERRORS)
     def test_init_cluster_still_fails_over(self, error, message):

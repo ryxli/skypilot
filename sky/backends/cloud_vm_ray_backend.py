@@ -1930,7 +1930,9 @@ class RetryingVmProvisioner(object):
                     prev_cluster_status is not None and
                     (prev_cluster_status != status_lib.ClusterStatus.INIT or
                      isinstance(e, exceptions.InvalidCloudConfigs)))
-                if cluster_cannot_fail_over or launchable_retries_disabled:
+                # Another candidate would run what the user cancelled.
+                if (cluster_cannot_fail_over or launchable_retries_disabled or
+                        isinstance(e, exceptions.ProvisionCancelledError)):
                     # Two cases cannot reach the tail below. An existing
                     # cluster is never failed over for (see _yield_zones, and
                     # the INIT-only assertion in that tail), except an INIT
@@ -5097,14 +5099,14 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
         if use_legacy:
             code = job_lib.JobLibCodeGen.cancel_jobs(jobs, cancel_all,
                                                      user_hash)
-            returncode, stdout, _ = self.run_on_head(handle,
-                                                     code,
-                                                     stream_logs=False,
-                                                     require_outputs=True)
+            returncode, stdout, stderr = self.run_on_head(handle,
+                                                          code,
+                                                          stream_logs=False,
+                                                          require_outputs=True)
             subprocess_utils.handle_returncode(
                 returncode, code,
                 f'Failed to cancel jobs on cluster {handle.cluster_name}.',
-                stdout)
+                stdout + stderr)
             cancelled_ids = message_utils.decode_payload(stdout)
         if cancelled_ids:
             logger.info(
