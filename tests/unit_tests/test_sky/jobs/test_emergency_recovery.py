@@ -1458,6 +1458,36 @@ class TestBatchCoordinatorEmergencyResume:
         assert _get_task_row(engine)['status'] == 'SUCCEEDED'
         fake_coordinator.run.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_cancel_running_batch_shuts_down_its_worker(
+            self, _mock_managed_jobs_db_conn, monkeypatch):
+        _seed_job(_mock_managed_jobs_db_conn, status='RUNNING')
+        entered = asyncio.Event()
+        stopped = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def run(batch):
+            batch._active_workers['my-worker'] = 3
+            loop.call_soon_threadsafe(entered.set)
+            assert stopped.wait(10)
+
+        batch_cls = controller.batch_coordinator.BatchCoordinator
+        monkeypatch.setattr(batch_cls, 'run', run)
+        shutdown = MagicMock(side_effect=lambda *_: stopped.set())
+        monkeypatch.setattr(batch_cls, '_shutdown_worker', shutdown)
+        callback, _ = _make_callback()
+        task = asyncio.create_task(
+            self._make_batch_controller()._run_batch_coordinator_task(
+                0, self._batch_task(), callback, is_resume=True))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            shutdown.assert_called_once_with('my-worker', 3)
+        finally:
+            stopped.set()
+
 
 class TestPoolEmergencyDuplicateGuard:
     """A forced (emergency / restart) recovery of a pool job must cancel the

@@ -132,8 +132,8 @@ Readers and writers are defined in `io_formats.py`:
 
 ## Cancellation
 
-- `sky jobs cancel` sends SIGTERM to the controller process
-- Coordinator's `_handle_sigterm()` calls `cancel()` then `sys.exit(1)`
+- `sky jobs cancel` cancels the selected job's controller task. On `CancelledError`, `_run_batch_coordinator_task()` calls that coordinator's `cancel()`.
+- The inline coordinator does not install process signal handlers. Controller step-down is not a user cancellation.
 - `cancel()` sets `_cancelled = True` flag and shuts down active worker **services** (the HTTP process on port 8290) via `/shutdown`
 - The dispatch loop checks `_cancelled` to break early
 - The pool clusters themselves are **not** terminated — they are a shared resource managed separately via `sky jobs pool`
