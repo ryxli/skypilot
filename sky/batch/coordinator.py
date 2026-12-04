@@ -25,8 +25,6 @@ import contextvars
 import json
 import logging
 import os
-import signal
-import sys
 import textwrap
 import threading
 import time
@@ -187,9 +185,6 @@ class BatchCoordinator:
         # Cancellation flag for inline (controller) mode.
         self._cancelled = False
 
-        # Register SIGTERM handler for graceful cancellation.
-        signal.signal(signal.SIGTERM, self._handle_sigterm)
-
     # ------------------------------------------------------------------
     # Main entry point
     # ------------------------------------------------------------------
@@ -222,16 +217,6 @@ class BatchCoordinator:
         except Exception:
             self._print_partial_results_instructions()
             raise
-
-    # ------------------------------------------------------------------
-    # SIGTERM handler (sky jobs cancel)
-    # ------------------------------------------------------------------
-
-    def _handle_sigterm(self, signum, frame) -> None:  # pylint: disable=unused-argument
-        """Graceful shutdown on ``sky jobs cancel``."""
-        logger.info('Received SIGTERM — shutting down workers...')
-        self.cancel()
-        sys.exit(1)
 
     def cancel(self) -> None:
         """Cancel the coordinator and shut down active workers.

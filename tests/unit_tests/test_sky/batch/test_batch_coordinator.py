@@ -1,5 +1,9 @@
-"""BatchCoordinator resume after a controller restart."""
+"""Batch coordinator lifecycle and recovery."""
+import asyncio
 import collections
+import multiprocessing
+import os
+import signal
 from unittest import mock
 
 import pytest
@@ -10,12 +14,8 @@ from sky.jobs import state as managed_job_state
 JOB_ID = 7
 
 
-@pytest.fixture
-def coordinator(monkeypatch):
-    """A resuming coordinator over a 5-item dataset, with no pool to reach."""
-    # Keep the coordinator from replacing pytest's SIGTERM handler.
-    monkeypatch.setattr(coordinator_lib.signal, 'signal', lambda *_a: None)
-    resumed = coordinator_lib.BatchCoordinator(
+def _coordinator(is_resume):
+    return coordinator_lib.BatchCoordinator(
         dataset_path='s3://bucket/inputs.jsonl',
         output_path='s3://bucket/outputs.jsonl',
         batch_size=2,
@@ -24,7 +24,52 @@ def coordinator(monkeypatch):
         input_format_dict={},
         output_formats_dict=[],
         job_id=JOB_ID,
-        is_resume=True)
+        is_resume=is_resume)
+
+
+def _controller_step_down(cancelled):
+
+    async def sibling_job():
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.touch()
+            raise
+
+    async def run():
+        sibling = asyncio.create_task(sibling_job())
+        await asyncio.sleep(0)
+        batch = _coordinator(is_resume=False)
+        with mock.patch.object(batch, '_resolve_formats'), mock.patch.object(
+                batch, '_count_and_split'):
+            batch.run()
+        os.kill(os.getpid(), signal.SIGTERM)
+        await sibling
+
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    asyncio.run(run())
+
+
+def test_controller_sigterm_after_batch_does_not_cancel_sibling(tmp_path):
+    cancelled = tmp_path / 'sibling-cancelled'
+    process = multiprocessing.get_context('spawn').Process(
+        target=_controller_step_down, args=(cancelled,))
+    process.start()
+    try:
+        process.join(timeout=30)
+        assert not cancelled.exists()
+        assert process.exitcode == -signal.SIGTERM
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
+        process.close()
+
+
+@pytest.fixture
+def coordinator(monkeypatch):
+    """A resuming coordinator over a 5-item dataset, with no pool to reach."""
+    resumed = _coordinator(is_resume=True)
     resumed._input_format = list(range(5))  # pylint: disable=protected-access
     for step in ('_resolve_formats', '_discover_workers',
                  '_shutdown_stale_workers', '_dispatch_all',
