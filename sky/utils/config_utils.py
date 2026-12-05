@@ -493,16 +493,16 @@ def _merge_node_selector_terms(
     The cross-product ``(B1 OR B2) AND (O1 OR O2)`` distributes to
     ``(B1 AND O1) OR (B1 AND O2) OR (B2 AND O1) OR (B2 AND O2)``.
     """
-    if not override_terms:
-        return base_terms
-    if not base_terms:
-        return copy.deepcopy(override_terms)
-
     for term in (*base_terms, *override_terms):
         if not isinstance(term, dict):
             raise exceptions.InvalidSkyPilotConfigError(
                 'Each entry in \'nodeSelectorTerms\' must be a dict, '
                 f'got {type(term).__name__}: {term!r}.')
+        unknown = term.keys() - {'matchExpressions', 'matchFields'}
+        if unknown:
+            raise exceptions.InvalidCloudConfigs(
+                'Invalid pod_config: unknown nodeSelectorTerms fields: '
+                f'{sorted(unknown)}')
 
     # In Kubernetes, an empty NodeSelectorTerm (no matchExpressions and no
     # matchFields) matches no nodes (logical FALSE). Drop empty terms before
