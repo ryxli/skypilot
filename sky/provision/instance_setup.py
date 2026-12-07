@@ -315,7 +315,12 @@ def _host_network_probe_cmd(mode: str) -> str:
         'sed -i -E "/^[[:space:]]*#?[[:space:]]*Port[[:space:]]+/d" '
         '/etc/ssh/sshd_config && '
         'echo "Port $1" >> /etc/ssh/sshd_config && '
-        'service ssh restart\' _ "$SKYPILOT_SSHD_PORT"; then '
+        # An sshd no service manager knows (the image has no init script for
+        # it) is reloaded through its pid file, or started if it never bound.
+        '{ service ssh restart || '
+        'kill -HUP "$(cat /var/run/sshd.pid 2>/dev/null)" 2>/dev/null || '
+        '"$(command -v sshd || echo /usr/sbin/sshd)"; }\' '
+        '_ "$SKYPILOT_SSHD_PORT"; then '
         'echo "Error: failed to restart sshd on port $SKYPILOT_SSHD_PORT" >&2; '
         'exit 1; fi; '
         'if ! timeout 5 bash -c \'until : <"/dev/tcp/localhost/$1"; do '
