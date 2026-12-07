@@ -82,8 +82,14 @@ def _get_context():
         return None
 
 
-def _handle_io_stream(io_stream, out_stream, args: _ProcessingArgs):
+def _handle_io_stream(io_stream,
+                      out_stream,
+                      args: _ProcessingArgs,
+                      task_process: Optional[subprocess.Popen] = None):
     """Process the stream of a process."""
+    if task_process is not None:
+        io_stream = io.BufferedReader(
+            subprocess_utils.TaskLogPipe(io_stream.fileno(), task_process))
     out_io = io.TextIOWrapper(io_stream,
                               encoding='utf-8',
                               newline='',
@@ -194,7 +200,8 @@ def run_with_log(
             within this time, it will be terminated and TimeoutExpired will be
             raised. None means no timeout (default).
         forward_sigterm: Whether to forward SIGTERM to the command's process
-            group while waiting for its exit. Only for dedicated executors.
+            group. Dedicated task executors also bound the log drain after a
+            nonzero exit so srun can observe failure despite inherited pipes.
 
     Returns the returncode or returncode, stdout and stderr of the command.
       Note that the stdout and stderr is already decoded.
@@ -292,9 +299,11 @@ def run_with_log(
                     replace_crlf=with_ray,
                     streaming_prefix=formatted_streaming_prefix,
                 )
+                task_process = proc if forward_sigterm and ctx is None else None
                 stdout_stream_handler = functools.partial(
                     _handle_io_stream,
                     args=args,
+                    task_process=task_process,
                 )
                 if proc.stderr is not None:
                     err_args = copy.copy(args)
@@ -302,6 +311,7 @@ def run_with_log(
                     stderr_stream_handler = functools.partial(
                         _handle_io_stream,
                         args=err_args,
+                        task_process=task_process,
                     )
             # Use a timer to enforce timeout during stream processing.
             # Without this, process_subprocess_stream blocks until the process

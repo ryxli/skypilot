@@ -2,11 +2,13 @@
 import collections
 import contextvars
 import functools
+import io
 import multiprocessing
 from multiprocessing import pool
 import os
 import random
 import resource
+import select
 import shlex
 import subprocess
 import sys
@@ -38,6 +40,43 @@ logger = sky_logging.init_logger(__name__)
 _fd_limit_warning_shown = False
 
 _PROCFS = '/proc'
+
+
+class TaskLogPipe(io.RawIOBase):
+    """Bound pipe reads after a task fails, even if descendants keep writing."""
+
+    def __init__(self, fd: int, proc: subprocess.Popen) -> None:
+        super().__init__()
+        self._fd = fd  # Popen owns and closes this descriptor.
+        self._proc = proc
+        self._poller = select.poll()
+        self._poller.register(fd, select.POLLIN)
+        self._drain_until: Optional[float] = None
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        while True:
+            if hasattr(os, 'waitid'):
+                # Leave the successful launcher waitable until logs finish.
+                # Reaping it early wakes the subprocess cleanup daemon.
+                status = os.waitid(os.P_PID, self._proc.pid,
+                                   os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                failed = status is not None and status.si_status != 0
+            else:
+                # Older macOS Pythons lack waitid; Slurm nodes use Linux.
+                failed = self._proc.poll() not in (None, 0)
+            if failed:
+                # Preserve final diagnostics without waiting for an orphan's
+                # EOF. Check even on a busy pipe, not just when a read stalls.
+                now = time.monotonic()
+                if self._drain_until is None:
+                    self._drain_until = now + 1.0
+                elif now >= self._drain_until:
+                    return 0
+            if self._poller.poll(500):
+                return os.readv(self._fd, [buffer])
 
 
 def _safe_children(process: 'psutil.Process') -> List['psutil.Process']:
