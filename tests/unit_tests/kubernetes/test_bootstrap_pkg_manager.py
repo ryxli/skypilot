@@ -52,6 +52,7 @@ def _extract(start_marker: str, end_marker: str, **render_vars) -> str:
                 'k8s_apt_mirrors': None,
                 'k8s_enable_docker_all': False,
                 'k8s_enable_docker_build': False,
+                'ray_installed_check_command': 'false',
                 **render_vars,
             })
 
@@ -396,6 +397,18 @@ def test_patch_is_the_first_optional_package(uv_runs):
     """STEP 2 waits up to 60s for `patch` before patching Ray, so it must not
     queue behind gcc and the other optional packages."""
     _, missing = _classify('nothing', uv_runs=uv_runs).split('|')
+    assert missing.split()[0] == 'patch'
+
+
+@pytest.mark.parametrize('runtime_prebuilt', [True, False])
+def test_gcc_is_installed_only_when_the_runtime_is_not_prebuilt(
+        runtime_prebuilt):
+    check = 'true' if runtime_prebuilt else 'false'
+    first, missing = _classify('nothing',
+                               uv_runs=True,
+                               ray_installed_check_command=check).split('|')
+    assert ('gcc' in missing.split()) is not runtime_prebuilt
+    assert first.split() == ['rsync']
     assert missing.split()[0] == 'patch'
 
 

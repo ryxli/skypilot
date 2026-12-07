@@ -1184,6 +1184,12 @@ available_node_types:
                 {% if conda_installation_commands or k8s_enable_docker_all or k8s_enable_docker_build %}
                 CURL_IS_CORE=true
                 {% endif %}
+                # An image that already carries the runtime (see
+                # RUNTIME_PREBUILT in STEP 2) has Ray and its dependencies
+                # installed, so nothing is compiled here and gcc is not needed.
+                if {{ ray_installed_check_command }}; then
+                  PACKAGES="$(echo " $PACKAGES " | sed 's/ gcc / /')"
+                fi
                 INSTALL_FIRST="";
                 MISSING_PACKAGES="";
                 for pkg in $PACKAGES; do
