@@ -401,7 +401,7 @@ def test_multiproc_merge_skips_uninitialized_file(tmp_path, monkeypatch):
     counter.inc(2)
     (tmp_path / 'histogram_424242.db').touch()
     registry = CollectorRegistry()
-    registry.register(metrics.InitializedMultiProcessCollector(str(tmp_path)))
+    registry.register(metrics.MultiProcessCollector(str(tmp_path)))
     assert registry.get_sample_value('sky_test_starts_total') == 2
 
 
@@ -1832,8 +1832,9 @@ def test_multiproc_collector_wrapped_once_and_shared(tmp_path):
 
         assert first is second
         assert isinstance(first, metrics.ResilientCollector)
-        assert isinstance(first._wrapped,
-                          metrics.InitializedMultiProcessCollector)
+        assert isinstance(first._wrapped, metrics.MultiProcessCollector)
+        # Alerting reads the health metric by this label.
+        assert first.name == 'MultiProcessCollector'
         assert metrics._resilient_collectors == [first]
 
 
