@@ -392,6 +392,19 @@ def test_register_keeps_a_live_gauge_opened_before_registration(
     assert registry.get_sample_value('sky_test_executors') == 3
 
 
+def test_multiproc_merge_skips_uninitialized_file(tmp_path, monkeypatch):
+    """A dead writer's zero-byte histogram file must not freeze the merge."""
+    monkeypatch.setattr(prom_values, 'ValueClass',
+                        prom_values.MultiProcessValue())
+    monkeypatch.setenv('PROMETHEUS_MULTIPROC_DIR', str(tmp_path))
+    counter = prom.Counter('sky_test_starts', 'Test.', registry=None)
+    counter.inc(2)
+    (tmp_path / 'histogram_424242.db').touch()
+    registry = CollectorRegistry()
+    registry.register(metrics.InitializedMultiProcessCollector(str(tmp_path)))
+    assert registry.get_sample_value('sky_test_starts_total') == 2
+
+
 def test_reap_stale_multiproc_files_keeps_files_the_holder_has_open(
         tmp_path, monkeypatch):
     """A worker that got a dead writer's pid opens the pid's livesum file at
@@ -1819,7 +1832,8 @@ def test_multiproc_collector_wrapped_once_and_shared(tmp_path):
 
         assert first is second
         assert isinstance(first, metrics.ResilientCollector)
-        assert isinstance(first._wrapped, multiprocess.MultiProcessCollector)
+        assert isinstance(first._wrapped,
+                          metrics.InitializedMultiProcessCollector)
         assert metrics._resilient_collectors == [first]
 
 
