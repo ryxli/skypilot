@@ -490,6 +490,30 @@ def _wrap_collector(collector) -> ResilientCollector:
     return wrapped
 
 
+class InitializedMultiProcessCollector:
+    """Merges only the multiproc files their writer has initialized.
+
+    A writer killed between creating its file and sizing it leaves a
+    zero-byte file that prometheus_client cannot parse. Counter and
+    histogram files outlive their writer by design, so one such file fails
+    every merge and freezes all multiproc metrics until the server restarts.
+    """
+
+    def __init__(self, multiproc_dir: str):
+        self._multiproc_dir = multiproc_dir
+
+    def collect(self):
+        files = []
+        for path in glob.glob(os.path.join(self._multiproc_dir, '*.db')):
+            try:
+                if os.path.getsize(path) > 0:
+                    files.append(path)
+            except FileNotFoundError:
+                # A live gauge reaped after the glob.
+                continue
+        return multiprocess.MultiProcessCollector.merge(files, accumulate=True)
+
+
 _multiproc_collector: Optional[ResilientCollector] = None
 _multiproc_collector_lock = threading.Lock()
 
@@ -500,13 +524,14 @@ def _get_multiproc_collector() -> ResilientCollector:
     The merge reads every per-pid file under ``PROMETHEUS_MULTIPROC_DIR``
     and is CPU-bound under the GIL, so wrapping it keeps concurrent
     scrapes from each running their own copy. Built lazily because
-    ``MultiProcessCollector()`` raises unless that directory is set.
+    ``PROMETHEUS_MULTIPROC_DIR`` is only set in multiproc deployments.
     """
     global _multiproc_collector
     with _multiproc_collector_lock:
         if _multiproc_collector is None:
             _multiproc_collector = _wrap_collector(
-                multiprocess.MultiProcessCollector(None))
+                InitializedMultiProcessCollector(
+                    os.environ['PROMETHEUS_MULTIPROC_DIR']))
         return _multiproc_collector
 
 
