@@ -3,6 +3,7 @@ Wait for parent_pid to exit, then SIGTERM (or SIGKILL if needed) the child
 processes of proc_pid.
 """
 import argparse
+import functools
 import os
 import signal
 import sys
@@ -13,6 +14,48 @@ import psutil
 
 # Environment variable to enable kill_pg in subprocess daemon.
 USE_KILL_PG_ENV_VAR = 'SKYPILOT_SUBPROCESS_DAEMON_KILL_PG'
+
+
+@functools.lru_cache(maxsize=1)
+def procfs_lists_children() -> bool:
+    """Whether /proc/<pid>/task/<tid>/children exists on this kernel."""
+    if not sys.platform.startswith('linux'):
+        return False
+    pid = os.getpid()
+    return os.path.exists(f'/proc/{pid}/task/{pid}/children')
+
+
+def descendant_pids_from_procfs(pid: int) -> Optional[List[int]]:
+    """PIDs of the descendants of ``pid``, read from its children files.
+
+    Reads only the subtree, where ``psutil.Process.children(recursive=True)``
+    reads the stat file of every process in the PID namespace. The kernel
+    may miss a child that is exiting during the read. Returns None where the
+    kernel has no children file (non-Linux, or CONFIG_PROC_CHILDREN off).
+    """
+    if not procfs_lists_children():
+        return None
+    descendants: List[int] = []
+    seen = {pid}
+    stack = [pid]
+    while stack:
+        cur = stack.pop()
+        try:
+            tids = os.listdir(f'/proc/{cur}/task')
+        except OSError:
+            continue
+        for tid in tids:
+            try:
+                with open(f'/proc/{cur}/task/{tid}/children', 'rb') as f:
+                    child_pids = [int(p) for p in f.read().split()]
+            except (OSError, ValueError):
+                continue
+            for child_pid in child_pids:
+                if child_pid not in seen:
+                    seen.add(child_pid)
+                    descendants.append(child_pid)
+                    stack.append(child_pid)
+    return descendants
 
 
 def daemonize():
@@ -167,7 +210,19 @@ def main():
                 # Refresh process tree for cleanup if process group is not
                 # available.
                 try:
-                    tmp_children = process.children(recursive=True)
+                    # Every daemon polls once a second, so read only this
+                    # subtree: a full /proc scan makes the fleet's cost grow
+                    # with daemons times processes.
+                    pids = descendant_pids_from_procfs(process.pid)
+                    if pids is None:
+                        tmp_children = process.children(recursive=True)
+                    else:
+                        tmp_children = []
+                        for pid in pids:
+                            try:
+                                tmp_children.append(psutil.Process(pid))
+                            except psutil.NoSuchProcess:
+                                pass
                     if tmp_children:
                         children = tmp_children
                 except psutil.NoSuchProcess:
