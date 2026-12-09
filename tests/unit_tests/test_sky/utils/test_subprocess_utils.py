@@ -13,6 +13,7 @@ from unittest import mock
 import psutil
 import pytest
 
+from sky.skylet import subprocess_daemon
 from sky.utils import subprocess_utils
 
 logger = logging.getLogger(__name__)
@@ -497,7 +498,7 @@ class TestFallbackChildren(unittest.TestCase):
 class TestDescendantPidsFromProcfs(unittest.TestCase):
 
     def test_matches_psutil_on_a_process_tree(self):
-        if not subprocess_utils._procfs_lists_children():
+        if not subprocess_daemon.procfs_lists_children():
             self.skipTest('kernel has no /proc/<pid>/task/<tid>/children')
         proc = subprocess.Popen(
             ['bash', '-c', '(sleep 60 & wait) & sleep 60 & wait'])
@@ -511,25 +512,25 @@ class TestDescendantPidsFromProcfs(unittest.TestCase):
             expected = {p.pid for p in parent.children(recursive=True)}
             self.assertEqual(len(expected), 3)
             self.assertEqual(
-                set(subprocess_utils._descendant_pids_from_procfs(proc.pid)),
+                set(subprocess_daemon.descendant_pids_from_procfs(proc.pid)),
                 expected)
         finally:
             subprocess_utils.kill_children_processes([proc.pid], force=True)
             proc.wait()
 
     def test_none_without_children_file(self):
-        with mock.patch.object(subprocess_utils,
-                               '_procfs_lists_children',
+        with mock.patch.object(subprocess_daemon,
+                               'procfs_lists_children',
                                return_value=False):
             self.assertIsNone(
-                subprocess_utils._descendant_pids_from_procfs(os.getpid()))
+                subprocess_daemon.descendant_pids_from_procfs(os.getpid()))
 
 
 class TestKillProcessDaemonInitialChildren(unittest.TestCase):
 
     def _daemon_cmd(self, procfs_pids, safe_children):
-        with mock.patch.object(subprocess_utils,
-                               '_descendant_pids_from_procfs',
+        with mock.patch.object(subprocess_daemon,
+                               'descendant_pids_from_procfs',
                                return_value=procfs_pids), \
              mock.patch.object(subprocess_utils,
                                '_safe_children',
