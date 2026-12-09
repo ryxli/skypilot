@@ -15,6 +15,7 @@ from prometheus_client import core as prom_core
 from prometheus_client import generate_latest
 from prometheus_client import multiprocess
 import prometheus_client as prom
+from prometheus_client.mmap_dict import MmapedDict
 import psutil
 import starlette.convertors
 import starlette.types
@@ -282,6 +283,69 @@ def _reap_stale_multiproc_files() -> int:
     return reaped
 
 
+# Serializes the multiproc merge against compaction, so a merge never reads
+# a compacted file together with the writer files already folded into it.
+# Both run in the main API server process.
+_multiproc_files_lock = threading.Lock()
+# Per-pid files that keep contributing after their writer exits. Counters,
+# histograms and summaries sum across pids; max gauges take the maximum.
+_AGGREGATE_FILE_PID_RE = re.compile(
+    r'^(counter|histogram|summary|gauge_max)_([0-9]+)\.db$')
+
+
+def _compact_exited_writer_files(multiproc_dir: str) -> int:
+    """Folds the aggregate files of exited writers into one file per type.
+
+    prometheus_client keeps these files after their writer exits so their
+    values still count, which leaves one file per short-lived process and
+    makes every merge slower until the server restarts. Only pids that no
+    live process holds are folded: a process that reuses a pid reopens and
+    keeps writing the dead writer's file.
+
+    Returns the number of files folded.
+    """
+    by_type: Dict[str, List[str]] = {}
+    for entry in os.scandir(multiproc_dir):
+        m = _AGGREGATE_FILE_PID_RE.match(entry.name)
+        if m is not None and _process_identity(int(m.group(2))) is None:
+            by_type.setdefault(m.group(1), []).append(entry.path)
+    folded = 0
+    for typ, exited in by_type.items():
+        compacted_path = os.path.join(multiproc_dir, f'{typ}_compacted.db')
+        values: Dict[str, Tuple[float, float]] = {}
+        with _multiproc_files_lock:
+            sources = list(exited)
+            if os.path.exists(compacted_path):
+                sources.append(compacted_path)
+            for path in sources:
+                if os.path.getsize(path) == 0:
+                    # Created by a writer killed before it sized the file.
+                    continue
+                for key, value, timestamp, _ in (
+                        MmapedDict.read_all_values_from_file(path)):
+                    if key in values:
+                        old_value, old_timestamp = values[key]
+                        if typ == 'gauge_max':
+                            value = max(old_value, value)
+                        else:
+                            value += old_value
+                        timestamp = max(old_timestamp, timestamp)
+                    values[key] = (value, timestamp)
+            # Not *.db, so a merge never globs the partial file.
+            tmp_path = f'{compacted_path}.tmp'
+            compacted = MmapedDict(tmp_path)
+            try:
+                for key, (value, timestamp) in values.items():
+                    compacted.write_value(key, value, timestamp)
+            finally:
+                compacted.close()
+            os.replace(tmp_path, compacted_path)
+            for path in exited:
+                os.remove(path)
+        folded += len(exited)
+    return folded
+
+
 async def multiproc_reaper_daemon(
         interval_seconds: int = _REAPER_INTERVAL_SECONDS) -> None:
     """Periodically reap multiproc prometheus files from dead workers.
@@ -323,6 +387,12 @@ async def multiproc_reaper_daemon(
                 logger.info(
                     f'Reaped prometheus multiproc files for {reaped} dead '
                     f'pid(s).')
+            folded = await asyncio.to_thread(
+                _compact_exited_writer_files,
+                os.environ['PROMETHEUS_MULTIPROC_DIR'])
+            if folded:
+                logger.info(f'Compacted {folded} prometheus multiproc '
+                            'file(s) of exited writers.')
         except asyncio.CancelledError:
             logger.info('Prometheus multiproc reaper cancelled')
             break
@@ -490,6 +560,36 @@ def _wrap_collector(collector) -> ResilientCollector:
     return wrapped
 
 
+class MultiProcessCollector:
+    """Merges only the multiproc files their writer has initialized.
+
+    Named like prometheus_client's collector so the health label
+    sky_apiserver_metrics_collector_active{collector="MultiProcessCollector"}
+    that alerting reads stays unchanged.
+
+    A writer killed between creating its file and sizing it leaves a
+    zero-byte file that prometheus_client cannot parse. Counter and
+    histogram files outlive their writer by design, so one such file fails
+    every merge and freezes all multiproc metrics until the server restarts.
+    """
+
+    def __init__(self, multiproc_dir: str):
+        self._multiproc_dir = multiproc_dir
+
+    def collect(self):
+        with _multiproc_files_lock:
+            files = []
+            for path in glob.glob(os.path.join(self._multiproc_dir, '*.db')):
+                try:
+                    if os.path.getsize(path) > 0:
+                        files.append(path)
+                except FileNotFoundError:
+                    # A live gauge reaped after the glob.
+                    continue
+            return multiprocess.MultiProcessCollector.merge(files,
+                                                            accumulate=True)
+
+
 _multiproc_collector: Optional[ResilientCollector] = None
 _multiproc_collector_lock = threading.Lock()
 
@@ -500,13 +600,13 @@ def _get_multiproc_collector() -> ResilientCollector:
     The merge reads every per-pid file under ``PROMETHEUS_MULTIPROC_DIR``
     and is CPU-bound under the GIL, so wrapping it keeps concurrent
     scrapes from each running their own copy. Built lazily because
-    ``MultiProcessCollector()`` raises unless that directory is set.
+    ``PROMETHEUS_MULTIPROC_DIR`` is only set in multiproc deployments.
     """
     global _multiproc_collector
     with _multiproc_collector_lock:
         if _multiproc_collector is None:
             _multiproc_collector = _wrap_collector(
-                multiprocess.MultiProcessCollector(None))
+                MultiProcessCollector(os.environ['PROMETHEUS_MULTIPROC_DIR']))
         return _multiproc_collector
 
 

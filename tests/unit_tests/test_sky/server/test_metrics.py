@@ -17,6 +17,7 @@ from prometheus_client import CollectorRegistry
 from prometheus_client import CONTENT_TYPE_LATEST
 from prometheus_client import core as prom_core
 from prometheus_client import generate_latest
+from prometheus_client import mmap_dict
 from prometheus_client import multiprocess
 from prometheus_client import values as prom_values
 import prometheus_client as prom
@@ -390,6 +391,65 @@ def test_register_keeps_a_live_gauge_opened_before_registration(
     registry = CollectorRegistry()
     multiprocess.MultiProcessCollector(registry, path=str(tmp_path))
     assert registry.get_sample_value('sky_test_executors') == 3
+
+
+def test_multiproc_merge_skips_uninitialized_file(tmp_path, monkeypatch):
+    """A dead writer's zero-byte histogram file must not freeze the merge."""
+    monkeypatch.setattr(prom_values, 'ValueClass',
+                        prom_values.MultiProcessValue())
+    monkeypatch.setenv('PROMETHEUS_MULTIPROC_DIR', str(tmp_path))
+    counter = prom.Counter('sky_test_starts', 'Test.', registry=None)
+    counter.inc(2)
+    (tmp_path / 'histogram_424242.db').touch()
+    registry = CollectorRegistry()
+    registry.register(metrics.MultiProcessCollector(str(tmp_path)))
+    assert registry.get_sample_value('sky_test_starts_total') == 2
+
+
+def _write_multiproc_values(path, values):
+    mmaped = mmap_dict.MmapedDict(str(path))
+    for (metric, sample, labels), value in values.items():
+        key = mmap_dict.mmap_key(metric, sample, [k for k, _ in labels],
+                                 [v for _, v in labels], 'Test.')
+        mmaped.write_value(key, value, 0.0)
+    mmaped.close()
+
+
+def _merged(tmp_path):
+    return {
+        (sample.name, tuple(sorted(sample.labels.items()))): sample.value
+        for family in metrics.MultiProcessCollector(str(tmp_path)).collect()
+        for sample in family.samples
+    }
+
+
+def test_compaction_folds_exited_writers_without_changing_totals(tmp_path):
+    """Exited writers' counter and max-gauge files fold into one file per
+    type; a live writer's file stays and the merged values do not change."""
+    starts = ('sky_test_starts', 'sky_test_starts_total', (('w', 'a'),))
+    peak = ('sky_test_peak', 'sky_test_peak', ())
+    _write_multiproc_values(tmp_path / 'counter_101.db', {starts: 2})
+    _write_multiproc_values(tmp_path / 'counter_102.db', {starts: 3})
+    _write_multiproc_values(tmp_path / 'counter_103.db', {starts: 5})
+    _write_multiproc_values(tmp_path / 'gauge_max_101.db', {peak: 7})
+    _write_multiproc_values(tmp_path / 'gauge_max_102.db', {peak: 4})
+    (tmp_path / 'histogram_104.db').touch()
+    before = _merged(tmp_path)
+    live = {103}
+    with patch('sky.server.metrics._process_identity',
+               side_effect=lambda pid: 'x' if pid in live else None):
+        assert metrics._compact_exited_writer_files(str(tmp_path)) == 5
+        assert _merged(tmp_path) == before
+        assert sorted(p.name for p in tmp_path.iterdir()) == [
+            'counter_103.db', 'counter_compacted.db', 'gauge_max_compacted.db',
+            'histogram_compacted.db'
+        ]
+        # A later pass adds to the compacted file.
+        live.clear()
+        assert metrics._compact_exited_writer_files(str(tmp_path)) == 1
+    assert _merged(tmp_path) == before
+    assert before[('sky_test_starts_total', (('w', 'a'),))] == 10
+    assert before[('sky_test_peak', ())] == 7
 
 
 def test_reap_stale_multiproc_files_keeps_files_the_holder_has_open(
@@ -1819,7 +1879,9 @@ def test_multiproc_collector_wrapped_once_and_shared(tmp_path):
 
         assert first is second
         assert isinstance(first, metrics.ResilientCollector)
-        assert isinstance(first._wrapped, multiprocess.MultiProcessCollector)
+        assert isinstance(first._wrapped, metrics.MultiProcessCollector)
+        # Alerting reads the health metric by this label.
+        assert first.name == 'MultiProcessCollector'
         assert metrics._resilient_collectors == [first]
 
 
