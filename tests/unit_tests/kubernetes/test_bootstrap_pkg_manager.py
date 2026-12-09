@@ -52,6 +52,7 @@ def _extract(start_marker: str, end_marker: str, **render_vars) -> str:
                 'k8s_apt_mirrors': None,
                 'k8s_enable_docker_all': False,
                 'k8s_enable_docker_build': False,
+                'ray_installed_check_command': 'false',
                 **render_vars,
             })
 
@@ -396,6 +397,18 @@ def test_patch_is_the_first_optional_package(uv_runs):
     """STEP 2 waits up to 60s for `patch` before patching Ray, so it must not
     queue behind gcc and the other optional packages."""
     _, missing = _classify('nothing', uv_runs=uv_runs).split('|')
+    assert missing.split()[0] == 'patch'
+
+
+@pytest.mark.parametrize('runtime_prebuilt', [True, False])
+def test_gcc_is_installed_only_when_the_runtime_is_not_prebuilt(
+        runtime_prebuilt):
+    check = 'true' if runtime_prebuilt else 'false'
+    first, missing = _classify('nothing',
+                               uv_runs=True,
+                               ray_installed_check_command=check).split('|')
+    assert ('gcc' in missing.split()) is not runtime_prebuilt
+    assert first.split() == ['rsync']
     assert missing.split()[0] == 'patch'
 
 
@@ -1105,3 +1118,53 @@ def test_wheel_install_tries_offline_first(offline_ok, online_ok, expect_online,
         assert os.path.exists(marker) == (expect_rc == 0)
     finally:
         shutil.rmtree(tmp)
+
+
+@pytest.mark.parametrize('existing', [None, '[Manager]\n'])
+def test_setup_sets_tasks_max_without_touching_the_packaged_config(
+        tmp_path, existing):
+    # A system.conf created before systemd is installed turns a later
+    # apt-get install of systemd into dpkg's conffile prompt; a drop-in
+    # belongs to no package.
+    [line] = [l for l in _template_lines() if 'DefaultTasksMax' in l]
+    conf = tmp_path / 'system.conf'
+    if existing is not None:
+        conf.write_text(existing)
+    script = line.strip().replace('/etc/systemd',
+                                  str(tmp_path)).replace('sudo ', '')
+    assert _run(script).returncode == 0
+    assert (conf.read_text() if conf.exists() else None) == existing
+    assert (tmp_path / 'system.conf.d' / 'skypilot.conf').read_text() == (
+        '[Manager]\nDefaultTasksMax=infinity\n')
+
+
+_HAS_GNU_SED = 'GNU' in subprocess.run(['sed', '--version'],
+                                       capture_output=True,
+                                       text=True,
+                                       check=False).stdout
+
+
+@pytest.mark.parametrize(('fuse_required', 'existing', 'expected'), [
+    (False, None, None),
+    (True, None, 'user_allow_other\n'),
+    pytest.param(False,
+                 '#user_allow_other\n',
+                 'user_allow_other\n',
+                 marks=pytest.mark.skipif(not _HAS_GNU_SED,
+                                          reason='the pod runs GNU sed -i')),
+])
+def test_setup_creates_fuse_conf_only_for_tasks_that_mount(
+        tmp_path, fuse_required, existing, expected):
+    # /etc/fuse.conf belongs to the fuse packages: created where nothing
+    # mounts, it turns a later apt-get install of fuse3 into dpkg's conffile
+    # prompt. Mounting tasks get the package from the bootstrap first.
+    [line
+    ] = [l for l in _template_lines() if '/etc/fuse.conf' in l and 'sudo' in l]
+    conf = tmp_path / 'fuse.conf'
+    if existing is not None:
+        conf.write_text(existing)
+    script = jinja2.Template(
+        line.strip()).render(k8s_fuse_device_required=fuse_required).replace(
+            '/etc/fuse.conf', str(conf)).replace('sudo ', '')
+    assert _run(script).returncode == 0
+    assert (conf.read_text() if conf.exists() else None) == expected
