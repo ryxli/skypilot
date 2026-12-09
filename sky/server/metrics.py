@@ -490,8 +490,12 @@ def _wrap_collector(collector) -> ResilientCollector:
     return wrapped
 
 
-class InitializedMultiProcessCollector:
+class MultiProcessCollector:
     """Merges only the multiproc files their writer has initialized.
+
+    Named like prometheus_client's collector so the health label
+    sky_apiserver_metrics_collector_active{collector="MultiProcessCollector"}
+    that alerting reads stays unchanged.
 
     A writer killed between creating its file and sizing it leaves a
     zero-byte file that prometheus_client cannot parse. Counter and
@@ -530,8 +534,7 @@ def _get_multiproc_collector() -> ResilientCollector:
     with _multiproc_collector_lock:
         if _multiproc_collector is None:
             _multiproc_collector = _wrap_collector(
-                InitializedMultiProcessCollector(
-                    os.environ['PROMETHEUS_MULTIPROC_DIR']))
+                MultiProcessCollector(os.environ['PROMETHEUS_MULTIPROC_DIR']))
         return _multiproc_collector
 
 
