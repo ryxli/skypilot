@@ -926,3 +926,24 @@ async def test_a_complete_stream_round_trips():
     body = await _collect_gzip(stream_utils.gzip_stream(_two_lines()))
 
     assert gzip.decompress(body).decode() == 'one\ntwo\n'
+
+
+@pytest.mark.asyncio
+async def test_output_written_as_the_request_finishes_is_not_lost(
+        monkeypatch, tmp_path):
+    """Output that lands between the last empty read and the status check is
+    still streamed: the tail reads once more after it sees the request done."""
+    log_path = tmp_path / 'request.log'
+    log_path.write_text('first\n')
+
+    async def get_request_status_async(request_id, include_msg=False):
+        del request_id, include_msg
+        with open(log_path, 'a', encoding='utf-8') as f:
+            f.write('last\n')
+        return requests_lib.StatusWithMsg(requests_lib.RequestStatus.SUCCEEDED,
+                                          None)
+
+    monkeypatch.setattr(requests_lib, 'get_request_status_async',
+                        get_request_status_async)
+
+    assert ''.join(await _collect(log_path)).startswith('first\nlast\n')
