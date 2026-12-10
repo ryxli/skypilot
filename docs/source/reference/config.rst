@@ -1914,8 +1914,8 @@ One of:
 - ``NO_UPLOAD``: like ``SERVICE_ACCOUNT``, and your local kubeconfig is not
   uploaded. The pods still have the service account's token.
 - ``NONE`` (case-insensitive, so ``none`` too): the pods get no Kubernetes
-  identity: no token is mounted and no roles are granted. Autodown is not
-  available. See :ref:`kubernetes-remote-identity-none`.
+  identity: no token is mounted and no roles are granted. Autodown is
+  performed by the API server. See :ref:`kubernetes-remote-identity-none`.
 
 With a remote API server, a user who is not an admin cannot make the API
 server's kubeconfig reach clusters that the server's own config does not send

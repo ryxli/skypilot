@@ -4711,8 +4711,9 @@ def _refresh_cluster(
     return record
 
 
-def _autodown_pods_without_identity(
-        cluster_name: str, handle: Optional[backends.ResourceHandle]) -> None:
+def _autodown_pods_without_identity(cluster_name: str,
+                                    handle: Optional[backends.ResourceHandle],
+                                    autostop: int) -> None:
     """Tears down an autodowning Kubernetes cluster whose pods have no token.
 
     Under `remote_identity: NONE` skylet decides the cluster is idle and marks
@@ -4726,10 +4727,11 @@ def _autodown_pods_without_identity(
             clouds.Kubernetes.remote_identity_is_none(launched.region,
                                                       launched)):
         return
+    idle = f' ({autostop} min)' if autostop >= 0 else ''
     global_user_state.add_cluster_event(
         cluster_name,
-        None, 'Autodowned by the API server after idle timeout '
-        '(remote_identity: NONE).',
+        None,
+        f'Autodowned by SkyPilot after idle timeout{idle}.',
         global_user_state.ClusterEventType.STATUS_CHANGE,
         nop_if_duplicate=True)
     try:
@@ -4744,7 +4746,9 @@ def _autodown_pods_without_identity(
 def refresh_cluster_records() -> None:
     """Refreshes the status of all clusters, except managed clusters.
 
-    Used by the background status refresh daemon.
+    Used by the background status refresh daemon, which also performs autodown
+    for Kubernetes clusters whose pods have no API identity
+    (_autodown_pods_without_identity).
     This function is a stripped-down version of get_clusters, with only the
     bare bones refresh logic.
 
@@ -4783,7 +4787,8 @@ def refresh_cluster_records() -> None:
         if (record is not None and
                 record['status'] == status_lib.ClusterStatus.AUTOSTOPPING and
                 record['to_down']):
-            _autodown_pods_without_identity(cluster_name, record['handle'])
+            _autodown_pods_without_identity(cluster_name, record['handle'],
+                                            record['autostop'])
         return record
 
     if len(cluster_names_without_launch_request) > 0:

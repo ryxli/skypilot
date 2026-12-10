@@ -379,20 +379,29 @@ class TestServerAutodown:
                 mock.patch.object(backend_utils, 'get_backend_from_handle',
                                   return_value=backend), \
                 mock.patch.object(backend_utils.global_user_state,
-                                  'add_cluster_event'):
+                                  'add_cluster_event') as mock_event:
             backend_utils.refresh_cluster_records()
-        return backend
+        return backend, mock_event
 
     def _record(self,
                 handle,
                 status=status_lib.ClusterStatus.AUTOSTOPPING,
                 to_down=True):
-        return {'status': status, 'to_down': to_down, 'handle': handle}
+        return {
+            'status': status,
+            'to_down': to_down,
+            'handle': handle,
+            'autostop': 30
+        }
 
     def test_tears_down_an_autodowning_cluster_without_a_token(self):
         handle = self._handle(remote_identity_none=True)
-        backend = self._refresh(self._record(handle))
+        backend, mock_event = self._refresh(self._record(handle))
         backend.teardown.assert_called_once_with(handle, terminate=True)
+        # The same cause the refresh records for clusters that delete
+        # themselves.
+        assert mock_event.call_args.args[2] == (
+            'Autodowned by SkyPilot after idle timeout (30 min).')
 
     @pytest.mark.parametrize('status,to_down,identity_none', [
         (status_lib.ClusterStatus.UP, True, True),
@@ -403,7 +412,7 @@ class TestServerAutodown:
         # Not autostopping, autostop without down, or pods that delete
         # themselves.
         handle = self._handle(remote_identity_none=identity_none)
-        backend = self._refresh(self._record(handle, status, to_down))
+        backend, _ = self._refresh(self._record(handle, status, to_down))
         backend.teardown.assert_not_called()
 
     def test_a_failed_teardown_does_not_abort_the_refresh(self):
@@ -415,7 +424,7 @@ class TestServerAutodown:
                 mock.patch.object(backend_utils.global_user_state,
                                   'add_cluster_event'):
             # pylint: disable-next=protected-access
-            backend_utils._autodown_pods_without_identity('c1', handle)
+            backend_utils._autodown_pods_without_identity('c1', handle, 30)
         backend.teardown.assert_called_once()
 
 

@@ -306,15 +306,19 @@ their service account no roles. The pods keep the account name
 ``skypilot-service-account``, so ``imagePullSecrets`` set on that account keep
 working.
 
-Under ``NONE``, these do not work:
+Autodown (``sky launch --down``, ``sky autostop --down``) works differently
+under ``NONE``. A cluster normally tears itself down through the Kubernetes
+API; a pod without a token cannot. The cluster still decides when it is idle,
+and the API server's status refresh tears it down with the server's own
+credentials, within about a minute. The teardown therefore needs an API server
+that is running: with a local API server that is stopped, it happens once the
+server is back. Managed jobs are not affected: the jobs controller tears their
+clusters down, and skips the idle autodown it would otherwise set on them as a
+safeguard.
 
-- Autodown (``sky launch --down``, ``sky autostop --down``). A cluster tears
-  itself down through the Kubernetes API, so SkyPilot refuses autodown at
-  launch. Use ``sky down`` instead. Managed jobs still run: the jobs controller
-  tears their clusters down, and skips the idle autodown it would otherwise set
-  on them as a safeguard.
-- ``kubectl`` or ``sky`` run inside a pod against the cluster's own Kubernetes
-  API. Removing that access is the purpose of ``NONE``.
+Under ``NONE``, ``kubectl`` or ``sky`` run inside a pod against the cluster's
+own Kubernetes API do not work. Removing that access is the purpose of
+``NONE``.
 
 SkyPilot also refuses a ``pod_config`` that would give the pods a token back:
 ``spec.serviceAccountName``, ``spec.serviceAccount``,
