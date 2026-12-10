@@ -1527,14 +1527,15 @@ def _create_virtual_instance(
         # Reset spinner since nodes are now allocated
         rich_utils.force_update_status(
             ux_utils.spinner_message('Launching', cluster_name=cluster_name))
-        return common.ProvisionRecord(provider_name='slurm',
-                                      region=region,
-                                      zone=partition,
-                                      cluster_name=cluster_name_on_cloud,
-                                      head_instance_id=slurm_utils.instance_id(
-                                          job_id, nodes[0]),
-                                      resumed_instance_ids=[],
-                                      created_instance_ids=[])
+        return common.ProvisionRecord(
+            provider_name='slurm',
+            region=region,
+            zone=partition,
+            cluster_name=cluster_name_on_cloud,
+            head_instance_id=slurm_utils.instance_id(job_id, nodes[0]),
+            resumed_instance_ids=[],
+            created_instance_ids=[],
+            runtime_metadata=common.ProvisionRuntimeMetadata(has_ray=False))
 
     resources = config.node_config
 
@@ -1833,11 +1834,12 @@ exit 1
         f'{skypilot_runtime_dir}/{skylet_constants.SKYLET_START_FILE}')
     # A spec written in the container inherits HOME=/root.
     # The keeper restores the host HOME before running it.
+    # The launch waits for this poll to start skylet, so keep it short.
     keeper_loop = (f'while true; do '
                    f'if [ -f {keeper_start_file} ]; then '
                    f'HOME={sky_cluster_home_dir} bash {keeper_start_file}; '
                    f'fi; '
-                   f'sleep 5; done')
+                   f'sleep 1; done')
     skylet_keeper_block = (
         f'( while true; do '
         f'SKY_HEAD_NODE=$(scontrol show hostnames '
@@ -2048,13 +2050,15 @@ touch {sky_cluster_home_dir}/.hushlogin
                          f'=== End of Slurm job logs ===')
         raise e
 
-    return common.ProvisionRecord(provider_name='slurm',
-                                  region=region,
-                                  zone=partition,
-                                  cluster_name=cluster_name_on_cloud,
-                                  head_instance_id=created_instance_ids[0],
-                                  resumed_instance_ids=[],
-                                  created_instance_ids=created_instance_ids)
+    return common.ProvisionRecord(
+        provider_name='slurm',
+        region=region,
+        zone=partition,
+        cluster_name=cluster_name_on_cloud,
+        head_instance_id=created_instance_ids[0],
+        resumed_instance_ids=[],
+        created_instance_ids=created_instance_ids,
+        runtime_metadata=common.ProvisionRuntimeMetadata(has_ray=False))
 
 
 @common_utils.retry
