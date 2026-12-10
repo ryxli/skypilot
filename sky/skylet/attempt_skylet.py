@@ -60,7 +60,8 @@ def _start_skylet_via_keeper() -> None:
 
     Skylet runs without its gRPC server: the server has no authentication and
     would listen on a compute node other users' jobs share, letting them run
-    commands as this cluster's user. Clients reach a Slurm skylet over srun.
+    commands as this cluster's user. Clients reach a Slurm skylet over srun,
+    and job submitters wake it through the schedule FIFO.
     """
     launch_env = _serialize_launch_env()
     start_spec = (
@@ -70,7 +71,7 @@ def _start_skylet_via_keeper() -> None:
         # exec preserves $$, so the PID file records skylet itself.
         f'echo $$ > {PID_FILE}\n'
         f'exec {constants.SKY_PYTHON_CMD} -m sky.skylet.skylet '
-        f'--no-grpc >> {SKYLET_LOG_FILE} 2>&1\n')
+        f'--no-grpc --schedule-fifo >> {SKYLET_LOG_FILE} 2>&1\n')
     # The spec may contain secrets.
     # Create it as 0600 before writing. os.replace preserves the mode.
     tmp_file = START_FILE + '.tmp'

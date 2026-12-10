@@ -3,9 +3,11 @@
 import argparse
 import concurrent.futures
 import os
+import select
 import signal
 import sys
 import time
+from typing import Optional
 
 import grpc
 
@@ -19,6 +21,8 @@ from sky.skylet import autostop_lib
 from sky.skylet import constants
 from sky.skylet import events
 from sky.skylet import hook_executor
+from sky.skylet import job_lib
+from sky.skylet import runtime_utils
 from sky.skylet import services
 
 # Use the explicit logger name so that the logger is under the
@@ -80,14 +84,61 @@ def start_grpc_server(port: int = constants.SKYLET_GRPC_PORT) -> grpc.Server:
     return server
 
 
-def run_event_loop():
-    """Run the existing event loop."""
+def _open_schedule_fifo() -> Optional[int]:
+    """Opens the FIFO job submitters wake skylet through.
+
+    Returns None if it cannot be created; submitters then find no reader and
+    start their jobs themselves (see job_lib.queue_job_on_skylet).
+    """
+    fifo_path = runtime_utils.get_runtime_dir_path(
+        constants.SKYLET_SCHEDULE_FIFO)
+    try:
+        if os.path.lexists(fifo_path):
+            os.remove(fifo_path)
+        os.mkfifo(fifo_path, 0o600)
+        # O_RDWR keeps a writer open, so the FIFO never reads as EOF and
+        # select only wakes for real writes.
+        return os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        logger.exception(f'Cannot open {fifo_path}; job submitters will '
+                         'start their jobs themselves.')
+        return None
+
+
+def _start_queued_jobs() -> None:
+    try:
+        job_lib.scheduler.schedule_step()
+    except Exception:  # pylint: disable=broad-except
+        # Like an event failure: keep skylet up; JobSchedulerEvent retries.
+        logger.exception('Starting queued jobs failed')
+
+
+def _serve_wakes(schedule_fifo: int, seconds: float) -> None:
+    """Starts queued jobs on each wake-up until seconds have passed."""
+    deadline = time.monotonic() + seconds
+    remaining = seconds
+    while remaining > 0:
+        readable, _, _ = select.select([schedule_fifo], [], [], remaining)
+        if readable:
+            os.read(schedule_fifo, 4096)
+            _start_queued_jobs()
+        remaining = deadline - time.monotonic()
+
+
+def run_event_loop(schedule_fifo: Optional[int] = None) -> None:
+    """Run the existing event loop, serving job wake-ups in between."""
 
     for event in EVENTS:
         event.start()
 
+    if schedule_fifo is not None:
+        # A wake-up sent while skylet was down went to the old FIFO.
+        _start_queued_jobs()
     while True:
-        time.sleep(events.EVENT_CHECKING_INTERVAL_SECONDS)
+        if schedule_fifo is None:
+            time.sleep(events.EVENT_CHECKING_INTERVAL_SECONDS)
+        else:
+            _serve_wakes(schedule_fifo, events.EVENT_CHECKING_INTERVAL_SECONDS)
         for event in EVENTS:
             event.run()
 
@@ -136,6 +187,10 @@ def main():
     parser.add_argument('--no-grpc',
                         action='store_true',
                         help='Run without the gRPC server.')
+    parser.add_argument('--schedule-fifo',
+                        action='store_true',
+                        help='Start queued jobs when a submitter writes to '
+                        'the schedule FIFO (Slurm).')
     args = parser.parse_args()
 
     # Clear any stale teardown-claim marker from a prior crashed skylet so
@@ -145,8 +200,9 @@ def main():
         signal.signal(signal.SIGTERM, _sigterm_handler)
 
     grpc_server = None if args.no_grpc else start_grpc_server(port=args.port)
+    schedule_fifo = _open_schedule_fifo() if args.schedule_fifo else None
     try:
-        run_event_loop()
+        run_event_loop(schedule_fifo)
     except KeyboardInterrupt:
         logger.info('Shutting down skylet...')
     finally:

@@ -203,7 +203,7 @@ ROOT_JOB_ID_ENV_VAR = f'{SKYPILOT_ENV_VAR_PREFIX}ROOT_JOB_ID'
 # cluster yaml is updated.
 #
 # TODO(zongheng,zhanghao): make the upgrading of skylet automatic?
-SKYLET_VERSION = '49'  # Slurm skylet runs without its gRPC server.
+SKYLET_VERSION = '50'  # Skylet starts queued jobs when woken.
 # The version of the lib files that skylet/jobs use. Whenever there is an API
 # change for the job_lib or log_lib, we need to bump this version, so that the
 # user can be notified to update their SkyPilot version on the remote cluster.
@@ -214,6 +214,10 @@ SKYLET_PID_FILE = '.sky/skylet_pid'
 SKYLET_PORT_FILE = '.sky/skylet_port'
 # The Slurm skylet keeper consumes this start spec.
 SKYLET_START_FILE = '.sky/skylet_start'
+# A FIFO a job submitter writes to so skylet starts queued jobs now. On Slurm
+# the submitter runs in a short-lived srun step, and a job driver started there
+# would die with the step.
+SKYLET_SCHEDULE_FIFO = '.sky/skylet_schedule'
 SKYLET_GRPC_PORT = 46590
 # Set on a Kubernetes hostNetwork pod: the port the server assigned to skylet
 # (host_network_probe's 'skylet' slot) and will dial.
