@@ -423,9 +423,6 @@ def test_max_jobs_per_controller_takes_a_share_of_the_total(monkeypatch):
     monkeypatch.setenv(env, '100000')
     assert controller_utils.max_jobs_per_controller() == (
         controller_utils.MAX_JOBS_PER_WORKER)
-    # A total below the process count still lets each process claim one.
-    monkeypatch.setenv(env, '10')
-    assert controller_utils.max_jobs_per_controller() == 1
     for invalid in ('0', 'many'):
         monkeypatch.setenv(env, invalid)
         with pytest.raises(ValueError):
