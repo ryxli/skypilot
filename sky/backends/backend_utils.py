@@ -4712,7 +4712,7 @@ def _refresh_cluster(
 
 
 def _autodown_pods_without_identity(cluster_name: str,
-                                    handle: Optional[backends.ResourceHandle],
+                                    handle: 'backends.CloudVmRayResourceHandle',
                                     autostop: int) -> None:
     """Tears down an autodowning Kubernetes cluster whose pods have no token.
 
@@ -4720,8 +4720,6 @@ def _autodown_pods_without_identity(cluster_name: str,
     it autostopping, but cannot delete its own pods; the server does it here.
     A failed teardown is logged and retried by the next refresh.
     """
-    if not isinstance(handle, backends.CloudVmRayResourceHandle):
-        return
     launched = handle.launched_resources
     if not (isinstance(launched.cloud, clouds.Kubernetes) and
             clouds.Kubernetes.remote_identity_is_none(launched.region,
@@ -4746,9 +4744,8 @@ def _autodown_pods_without_identity(cluster_name: str,
 def refresh_cluster_records() -> None:
     """Refreshes the status of all clusters, except managed clusters.
 
-    Used by the background status refresh daemon, which also performs autodown
-    for Kubernetes clusters whose pods have no API identity
-    (_autodown_pods_without_identity).
+    Used by the background status refresh daemon. Also tears down autodowning
+    clusters whose pods have no API identity to do it themselves.
     This function is a stripped-down version of get_clusters, with only the
     bare bones refresh logic.
 
