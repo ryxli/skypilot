@@ -2,17 +2,21 @@
 
 import base64
 import binascii
+import hashlib
 import ipaddress
+import json
 import logging
 import re
 import shlex
 import subprocess
+import time
 from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 from sky.utils import command_runner
 from sky.utils import hostlist_utils
 from sky.utils import subprocess_utils
 from sky.utils import timeline
+from sky.utils.db import kv_cache
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +47,8 @@ _JOB_STEP_NOT_FOUND_REGEX = re.compile(
 # expiry the SSH process is killed and subprocess.TimeoutExpired is raised,
 # which the aggregation callers degrade to an empty per-cluster result.
 _INVENTORY_TIMEOUT_SECONDS = 60
+# The login user's env changes only with its shell profile.
+_LOGIN_ENV_CACHE_TTL_SECONDS = 300
 
 # Regex pattern to extract partition names from scontrol output
 # Matches PartitionName=<name> and captures until the next field
@@ -1333,24 +1339,38 @@ class SlurmClient:
         Returns:
             Dictionary of environment variable name -> value.
         """
-        env: Dict[str, str] = {}
-        try:
-            rc, stdout, stderr = self._run_slurm_cmd('env')
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(
-                'Failed to fetch remote env from %s; continuing '
-                'with available user variables: %s', self.ssh_host, e)
+        identity = (self.ssh_host, self.ssh_port, self.ssh_user,
+                    self.ssh_proxy_command, self.ssh_proxy_jump)
+        cache_key = ('slurm:login_env:' +
+                     hashlib.sha256(repr(identity).encode()).hexdigest())
+        cached_env = kv_cache.get_cache_entry(cache_key)
+        if cached_env is not None:
+            env: Dict[str, str] = json.loads(cached_env)
         else:
-            if rc != 0:
+            env = {}
+            try:
+                rc, stdout, stderr = self._run_slurm_cmd('env')
+            except Exception as e:  # pylint: disable=broad-except
                 logger.warning(
-                    'Failed to fetch remote env from %s '
-                    '(exit code %s); continuing with available '
-                    'user variables: %s', self.ssh_host, rc, stderr)
+                    'Failed to fetch remote env from %s; continuing '
+                    'with available user variables: %s', self.ssh_host, e)
             else:
-                for line in stdout.splitlines():
-                    if '=' in line:
-                        key, _, value = line.partition('=')
-                        env[key] = value
+                if rc != 0:
+                    logger.warning(
+                        'Failed to fetch remote env from %s '
+                        '(exit code %s); continuing with available '
+                        'user variables: %s', self.ssh_host, rc, stderr)
+                else:
+                    for line in stdout.splitlines():
+                        if '=' in line:
+                            key, _, value = line.partition('=')
+                            env[key] = value
+                    # Every command runner for a Slurm cluster with a tmpdir
+                    # asks for this env, so uncached it is one SSH session on
+                    # the login node per remote command.
+                    kv_cache.add_or_update_cache_entry(
+                        cache_key, json.dumps(env),
+                        time.time() + _LOGIN_ENV_CACHE_TTL_SECONDS)
         if self.slurm_user is not None:
             env.update(USER=self.slurm_user, LOGNAME=self.slurm_user)
             # HOME must refer to the workload account for path expansion.
