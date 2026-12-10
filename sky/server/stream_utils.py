@@ -5,6 +5,7 @@ import collections
 import os
 import pathlib
 import random
+import time
 from typing import (Any, AsyncGenerator, Deque, List, Optional, Set, TextIO,
                     Union)
 import zlib
@@ -58,6 +59,12 @@ _WAITING_STATUS_CHECK_JITTER = 0.4
 # A parked request does not write to its log, so while the request is parked
 # and the log has no new bytes, the tail also reads the file less often.
 _WAITING_IDLE_READ_INTERVAL = 1.0
+# A log tail whose client consumed nothing, heartbeats included, for this
+# long is treated as disconnected and its request killed. Heartbeats go out
+# every _HEARTBEAT_INTERVAL, so a live client never gets near it. Without it
+# a stalled client holds the request's thread.
+_STALLED_CLIENT_TIMEOUT = 300
+_TAIL_SUPERVISION_INTERVAL = 30
 
 
 class RequestOutputPipe:
@@ -822,17 +829,38 @@ async def _discard_log_after_stream(
 
 
 async def _supervise_tail(
-        stream: AsyncGenerator[str, None],
+        stream: AsyncGenerator[str, None], request_id: str,
         output: Optional[RequestOutputPipe]) -> AsyncGenerator[str, None]:
-    """Yields from a log tail's stream; aborts its live output at the end.
+    """Yields from a log tail's stream; kills its request when it must stop.
 
-    Aborting makes the tail's later writes fail instead of blocking on a pipe
-    that nobody reads.
+    The request exists only to serve this stream, so it is killed when the
+    client has taken nothing for _STALLED_CLIENT_TIMEOUT. A live output is
+    aborted when the stream ends, so the tail's writes fail instead of
+    blocking.
     """
+    # When the stream last handed the client a chunk that it has not yet
+    # taken; None while the stream itself is working.
+    handed_over_at: Optional[float] = None
+
+    async def supervise() -> None:
+        while True:
+            await asyncio.sleep(_TAIL_SUPERVISION_INTERVAL)
+            if (handed_over_at is not None and time.monotonic() - handed_over_at
+                    > _STALLED_CLIENT_TIMEOUT):
+                logger.warning(f'Killing log tail request {request_id}: its '
+                               f'client took nothing for '
+                               f'{_STALLED_CLIENT_TIMEOUT}s.')
+                await requests_lib.kill_request_async(request_id)
+                return
+
+    supervisor = asyncio.create_task(supervise())
     try:
         async for chunk in stream:
+            handed_over_at = time.monotonic()
             yield chunk
+            handed_over_at = None
     finally:
+        supervisor.cancel()
         if output is not None:
             output.abort()
 
@@ -907,7 +935,7 @@ def stream_response(
     if discard_log_after_stream:
         # This response is the log's only reader, so the request exists to
         # serve it, and the stream may stop it.
-        stream = _supervise_tail(stream, output)
+        stream = _supervise_tail(stream, request_id, output)
         stream = _discard_log_after_stream(stream, request_id)
     else:
         assert output is None, 'A live output has no reader but this stream.'
