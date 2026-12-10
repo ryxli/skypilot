@@ -1004,3 +1004,41 @@ async def test_abort_unblocks_a_writer_on_a_full_pipe():
     assert await asyncio.wait_for(writer, timeout=5) == 'broken'
     output.close_writer()
     assert output.at_eof
+
+
+def _supervise_quickly(monkeypatch):
+    monkeypatch.setattr(stream_utils, '_TAIL_SUPERVISION_INTERVAL', 0.01)
+    monkeypatch.setattr(stream_utils, '_STALLED_CLIENT_TIMEOUT', 0.05)
+    killed = []
+
+    async def kill_request_async(request_id):
+        killed.append(request_id)
+        return True
+
+    monkeypatch.setattr(requests_lib, 'kill_request_async', kill_request_async)
+    return killed
+
+
+async def _until(condition):
+    for _ in range(200):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_client_kills_its_tail(monkeypatch):
+    """A client that stops taking chunks, heartbeats included, counts as
+    disconnected: its request is killed."""
+    killed = _supervise_quickly(monkeypatch)
+
+    async def endless():
+        while True:
+            yield 'line\n'
+
+    stream = stream_utils._supervise_tail(endless(), 'rid', None)
+    assert await stream.__anext__() == 'line\n'
+    await _until(lambda: killed)
+    await stream.aclose()
+
+    assert killed == ['rid']
