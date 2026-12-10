@@ -4,6 +4,7 @@ from unittest import mock
 
 import pytest
 
+from sky import clouds
 from sky import provision as provision_lib
 from sky.skylet import autostop_lib
 from sky.skylet import events
@@ -75,3 +76,30 @@ def test_autodown_terminates_workers_then_head():
                             side_effect=lambda: None)
     assert [c.kwargs.get('worker_only') for c in mock_op.call_args_list
            ] == [True, None]
+
+
+def test_autodown_without_pod_identity_leaves_teardown_to_the_server():
+    """Under remote_identity: NONE the pod has no token to delete itself."""
+    event = events.StopEvent.__new__(events.StopEvent)
+    config = mock.MagicMock(down=True)
+    cluster_config = {
+        'cluster_name': 'mycluster-aaaa',
+        'max_workers': 1,
+        'provider': {
+            'remote_identity_none': True
+        },
+    }
+    with mock.patch.dict(os.environ), \
+         mock.patch.object(events.subprocess, 'run'), \
+         mock.patch.object(autostop_lib,
+                           'set_autostopping_started') as mock_started, \
+         mock.patch.object(event, '_execute_hook_if_present'), \
+         mock.patch.object(provision_lib,
+                           'terminate_instances') as mock_terminate:
+        # pylint: disable-next=protected-access
+        event._stop_cluster_with_new_provisioner(config, cluster_config,
+                                                 'kubernetes',
+                                                 clouds.Kubernetes())
+    # The server's refresh sees this flag through IsAutostopping.
+    mock_started.assert_called_once()
+    mock_terminate.assert_not_called()

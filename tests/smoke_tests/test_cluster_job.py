@@ -4766,7 +4766,6 @@ def test_autostop_with_unhealthy_ray_cluster(generic_cloud: str):
 @pytest.mark.no_hyperbolic  # Hyperbolic does not support num_nodes > 1 yet
 @pytest.mark.no_shadeform  # Shadeform does not support num_nodes > 1 yet
 @pytest.mark.no_seeweb  # Seeweb does not support autostop
-@pytest.mark.no_remote_identity_none  # Autodown.
 def test_autodown(generic_cloud: str):
     name = smoke_tests_utils.get_cluster_name()
     num_nodes = 2
@@ -5365,25 +5364,22 @@ def test_kubernetes_remote_identity_none():
 
 @pytest.mark.kubernetes
 def test_kubernetes_remote_identity_none_refusals():
-    """NONE refuses what would need, or hand back, pod credentials: autodown,
-    and a pod_config that mounts the token. Dryrun only, so no pods.
+    """NONE refuses a pod_config that hands the token back. Dryrun only, so no
+    pods. Autodown is accepted; test_autodown covers it under NONE.
     """
     name = smoke_tests_utils.get_cluster_name()
     launch = (f'sky launch -y -c {name} --infra kubernetes --dryrun '
               f'{smoke_tests_utils.LOW_RESOURCE_ARG}')
-    autodown = f'{launch} --down -i 1 echo hi'
     automount = (f'{launch} --config '
                  'kubernetes.pod_config.spec.automountServiceAccountToken=true'
                  ' echo hi')
     commands = [
-        f's=$({autodown} {_K8S_IDENTITY_NONE} 2>&1) && exit 1; echo "$s"; '
-        'echo "$s" | grep "Autodown needs the pod to delete itself"',
         f's=$({automount} {_K8S_IDENTITY_NONE} 2>&1) && exit 1; echo "$s"; '
         'echo "$s" | grep "automountServiceAccountToken would give them some"',
     ]
     if not smoke_tests_utils.is_remote_identity_none_test():
         # Controls: the same commands without NONE are accepted.
-        commands += [autodown, automount]
+        commands += [automount]
     test = smoke_tests_utils.Test(
         'kubernetes_remote_identity_none_refusals',
         commands,
