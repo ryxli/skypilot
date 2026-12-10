@@ -195,6 +195,10 @@ async def check_network_connection() -> None:
         await asyncio.sleep(random.uniform(0, min(waited, reuse_window)))
 
 
+# Longest a controller process at its job cap waits before it rechecks its
+# load; a claimed job ending wakes it sooner.
+_CAPACITY_WAIT_SECONDS = 60
+
 # How often each controller process checks its jobs' deadlines
 # (job.wait_for_scheduling_timeout).
 _DEADLINE_CHECK_INTERVAL_SECONDS = 30
@@ -4002,6 +4006,10 @@ class ControllerManager:
         # Must hold _job_tasks_lock when accessing.
         self._deadline_cancelled: Set[int] = set()
 
+        # Set when a claimed job's loop ends, waking a monitor loop that is
+        # waiting at the job cap.
+        self._capacity_freed = asyncio.Event()
+
         self._pid = os.getpid()
         self._pid_started_at = psutil.Process(self._pid).create_time()
 
@@ -4564,9 +4572,14 @@ class ControllerManager:
             self.job_costs[job_id] = cost_units
         task = await create_background_task(
             self.run_job_loop(job_id, log_file, pool))
+
         # Release the cost however the job loop ends, including when it fails
         # before the job is added to job_tasks.
-        task.add_done_callback(lambda _: self.job_costs.pop(job_id, None))
+        def release(_: asyncio.Task) -> None:
+            self.job_costs.pop(job_id, None)
+            self._capacity_freed.set()
+
+        task.add_done_callback(release)
 
         logger.info(f'Job {job_id} started successfully')
 
@@ -4786,6 +4799,17 @@ class ControllerManager:
                            f'{common_utils.format_exception(e)}')
             return full
 
+    async def _wait_for_capacity(self, timeout: float) -> None:
+        """Waits until a claimed job ends, or timeout seconds.
+
+        The timeout catches capacity freed without a job ending: a job whose
+        cost units drop once its cluster is up.
+        """
+        try:
+            await asyncio.wait_for(self._capacity_freed.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+
     def _claimed_load(self) -> Tuple[int, int]:
         """The (jobs, cost units) this process holds against its job cap.
 
@@ -4809,6 +4833,9 @@ class ControllerManager:
         pid_str = str(self._pid)
 
         while True:
+            # Cleared before the load is read, so a job that ends after the
+            # read still wakes the wait below.
+            self._capacity_freed.clear()
             async with self._job_tasks_lock:
                 running_jobs, running_units = self._claimed_load()
 
@@ -4832,14 +4859,9 @@ class ControllerManager:
                 await asyncio.sleep(30)
                 continue
 
-            # Normally, 200 jobs can run on each controller. But if we have a
-            # ton of controllers, we need to limit the number of jobs that can
-            # run on each controller, to achieve a total of 2000 jobs across all
-            # controllers. That share is counted in cost units, so cheaper jobs
-            # can run more of them, up to 200 jobs on this controller.
-            max_jobs = min(controller_utils.MAX_JOBS_PER_WORKER,
-                           (controller_utils.MAX_TOTAL_RUNNING_JOBS //
-                            controller_utils.get_number_of_jobs_controllers()))
+            # This process's share of the total cap, counted in cost units so
+            # cheaper jobs can run more of them, up to MAX_JOBS_PER_WORKER.
+            max_jobs = controller_utils.max_jobs_per_controller()
             max_units = max_jobs * controller_utils.JOB_COST_UNITS
 
             if metrics_lib.METRICS_ENABLED:
@@ -4853,8 +4875,8 @@ class ControllerManager:
             # less than one full job.
             if (running_jobs >= controller_utils.MAX_JOBS_PER_WORKER or
                     running_units >= max_units):
-                logger.info('Too many jobs running, waiting for 60 seconds')
-                await asyncio.sleep(60)
+                logger.info('Too many jobs running, waiting for one to end')
+                await self._wait_for_capacity(_CAPACITY_WAIT_SECONDS)
                 continue
 
             # A claim already past this check when the mark appears still lands;

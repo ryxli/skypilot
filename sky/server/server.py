@@ -5178,6 +5178,7 @@ if __name__ == '__main__':
     # and compute_server_config() does not check the short-pool floor.
     server_config.validate_explicit_worker_counts()
     controller_utils.explicit_jobs_controllers()
+    controller_utils.max_total_running_jobs()
 
     config = server_config.compute_server_config(
         cmd_args.deploy,
