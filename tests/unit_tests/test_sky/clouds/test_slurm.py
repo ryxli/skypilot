@@ -1933,7 +1933,9 @@ class TestProvisionTimeoutPassthrough:
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, '78', 120,
                                                         'gpu', mock.ANY)
         mock_wait_for_job_ready.assert_called_once_with(
-            mock_runner, mock_client, '78',
+            mock_runner,
+            mock_client,
+            '78',
             '/home/testuser/.sky_clusters/test-held/.sky_sbatch_ready',
             '/home/testuser/.sky_provision/slurm-78.out',
             on_wait=None)
@@ -3302,6 +3304,61 @@ class TestHelperPathFunctions:
 class TestGetEnv:
     """Test SlurmClient.get_env() parsing."""
 
+    @pytest.fixture(autouse=True)
+    def login_env_cache(self, monkeypatch):
+        """The server's key-value cache, as (value, expires_at) by key."""
+        entries = {}
+
+        def get(key):
+            value, expires_at = entries.get(key, (None, 0.0))
+            return value if expires_at > slurm.time.time() else None
+
+        monkeypatch.setattr(slurm.kv_cache, 'get_cache_entry', get)
+        monkeypatch.setattr(
+            slurm.kv_cache, 'add_or_update_cache_entry',
+            lambda key, value, expires_at: entries.__setitem__(
+                key, (value, expires_at)))
+        return entries
+
+    def test_login_env_is_read_once_per_ttl(self, monkeypatch):
+        now = [1000.0]
+        monkeypatch.setattr(slurm.time, 'time', lambda: now[0])
+        client = slurm.SlurmClient('host', 22, 'login')
+        with mock.patch.object(client,
+                               '_run_slurm_cmd',
+                               return_value=(0, 'SCRATCH=/fsx\n', '')) as run:
+            first = client.get_env()
+            again = slurm.SlurmClient('host', 22, 'login').get_env()
+            now[0] += slurm._LOGIN_ENV_CACHE_TTL_SECONDS
+            later = client.get_env()
+
+        assert first == again == later == {'SCRATCH': '/fsx'}
+        assert run.call_count == 2
+
+    def test_failed_env_read_is_not_cached(self):
+        client = slurm.SlurmClient('host', 22, 'login')
+        with mock.patch.object(client,
+                               '_run_slurm_cmd',
+                               side_effect=[(1, '', 'denied'),
+                                            (0, 'SCRATCH=/fsx\n', '')]):
+            assert client.get_env() == {}
+            assert client.get_env() == {'SCRATCH': '/fsx'}
+
+    def test_submit_user_overrides_apply_to_cached_env(self):
+        login = slurm.SlurmClient('host', 22, 'login')
+        with mock.patch.object(login,
+                               '_run_slurm_cmd',
+                               return_value=(0, 'USER=login\n', '')):
+            login.get_env()
+        alice = slurm.SlurmClient('host', 22, 'login', slurm_user='alice')
+        with mock.patch.object(alice, '_run_slurm_cmd') as run, \
+                mock.patch.object(alice, 'get_remote_home_dir',
+                                  return_value='/home/alice'):
+            env = alice.get_env()
+
+        run.assert_not_called()
+        assert env['USER'] == 'alice' and env['HOME'] == '/home/alice'
+
     def test_submit_user_path_variables(self):
         client = slurm.SlurmClient('host', 22, 'login', slurm_user='alice')
         with mock.patch.object(
@@ -3373,6 +3430,11 @@ class TestGetEnv:
     def test_parses_env_output(self):
         client = mock.MagicMock(spec=slurm.SlurmClient)
         client.slurm_user = None
+        client.configure_mock(ssh_host='host',
+                              ssh_port=22,
+                              ssh_user='login',
+                              ssh_proxy_command=None,
+                              ssh_proxy_jump=None)
         client._run_slurm_cmd.return_value = (
             0, 'HOME=/home/ubuntu\nUSER=ubuntu\n', '')
         # Call the real method with the mocked client
@@ -3382,6 +3444,11 @@ class TestGetEnv:
     def test_handles_values_with_equals(self):
         client = mock.MagicMock(spec=slurm.SlurmClient)
         client.slurm_user = None
+        client.configure_mock(ssh_host='host',
+                              ssh_port=22,
+                              ssh_user='login',
+                              ssh_proxy_command=None,
+                              ssh_proxy_jump=None)
         client._run_slurm_cmd.return_value = (0,
                                               'PATH=/usr/bin:/bin\nFOO=a=b\n',
                                               '')
@@ -3392,7 +3459,11 @@ class TestGetEnv:
     def test_command_failure_returns_empty(self):
         client = mock.MagicMock(spec=slurm.SlurmClient)
         client.slurm_user = None
-        client.ssh_host = 'host'
+        client.configure_mock(ssh_host='host',
+                              ssh_port=22,
+                              ssh_user='login',
+                              ssh_proxy_command=None,
+                              ssh_proxy_jump=None)
         client._run_slurm_cmd.return_value = (1, '', 'Connection refused')
         env = slurm.SlurmClient.get_env(client)
         assert env == {}
