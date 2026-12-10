@@ -553,15 +553,10 @@ class Kubernetes(clouds.Cloud):
             'Stopping clusters is not supported on Kubernetes.')
         unsupported_features[clouds.CloudImplementationFeatures.AUTOSTOP] = (
             'Auto-stop is not supported on Kubernetes.')
+        # Autodown works under `remote_identity: NONE` too: the pod cannot
+        # delete itself, so the API server's status refresh tears it down
+        # (backend_utils.refresh_cluster_records).
         for context in contexts:
-            if cls.remote_identity_is_none(context, resources):
-                unsupported_features[
-                    clouds.CloudImplementationFeatures.AUTODOWN] = (
-                        'Autodown needs the pod to delete itself through the '
-                        'Kubernetes API, and `remote_identity: NONE` '
-                        f'(context {context!r}) gives it no credentials. '
-                        'Tear the cluster down with `sky down`, or use another '
-                        'remote_identity.')
             # Allow spot instances if supported by the cluster
             try:
                 # Run spot label check and network type detection concurrently

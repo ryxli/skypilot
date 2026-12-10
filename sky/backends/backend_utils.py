@@ -4711,6 +4711,36 @@ def _refresh_cluster(
     return record
 
 
+def _autodown_pods_without_identity(
+        cluster_name: str, handle: Optional[backends.ResourceHandle]) -> None:
+    """Tears down an autodowning Kubernetes cluster whose pods have no token.
+
+    Under `remote_identity: NONE` skylet decides the cluster is idle and marks
+    it autostopping, but cannot delete its own pods; the server does it here.
+    A failed teardown is logged and retried by the next refresh.
+    """
+    if not isinstance(handle, backends.CloudVmRayResourceHandle):
+        return
+    launched = handle.launched_resources
+    if not (isinstance(launched.cloud, clouds.Kubernetes) and
+            clouds.Kubernetes.remote_identity_is_none(launched.region,
+                                                      launched)):
+        return
+    global_user_state.add_cluster_event(
+        cluster_name,
+        None, 'Autodowned by the API server after idle timeout '
+        '(remote_identity: NONE).',
+        global_user_state.ClusterEventType.STATUS_CHANGE,
+        nop_if_duplicate=True)
+    try:
+        get_backend_from_handle(handle).teardown(handle, terminate=True)
+    except Exception as e:  # pylint: disable=broad-except
+        # One cluster's failed teardown must not abort the refresh of the
+        # others; the cluster stays AUTOSTOPPING and the next refresh retries.
+        logger.warning(f'Failed to autodown {cluster_name!r}: '
+                       f'{common_utils.format_exception(e)}')
+
+
 def refresh_cluster_records() -> None:
     """Refreshes the status of all clusters, except managed clusters.
 
@@ -4745,11 +4775,16 @@ def refresh_cluster_records() -> None:
                                             cluster_names_with_launch_request)
 
     def _refresh_cluster_record(cluster_name):
-        return _refresh_cluster(cluster_name,
-                                force_refresh_statuses=set(
-                                    status_lib.ClusterStatus),
-                                include_user_info=False,
-                                summary_response=True)
+        record = _refresh_cluster(cluster_name,
+                                  force_refresh_statuses=set(
+                                      status_lib.ClusterStatus),
+                                  include_user_info=False,
+                                  summary_response=True)
+        if (record is not None and
+                record['status'] == status_lib.ClusterStatus.AUTOSTOPPING and
+                record['to_down']):
+            _autodown_pods_without_identity(cluster_name, record['handle'])
+        return record
 
     if len(cluster_names_without_launch_request) > 0:
         # Do not refresh the clusters that have an active launch request.

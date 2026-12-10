@@ -509,6 +509,13 @@ class StopEvent(SkyletEvent):
         # never observes the AUTOSTOPPING state; the server reads this event
         # back to still attribute the termination to autostop. Best-effort.
         if autostop_config.down and isinstance(cloud, clouds.Kubernetes):
+            if cluster_config['provider'].get('remote_identity_none', False):
+                # The pod has no credentials to delete itself. The API server
+                # sees the autostopping flag in its status refresh and tears
+                # the cluster down.
+                logger.info('remote_identity: NONE; leaving the teardown to '
+                            'the API server.')
+                return
             # pylint: disable=import-outside-toplevel
             from sky.provision.kubernetes import instance as k8s_instance
             k8s_instance.emit_autostop_event_best_effort(
