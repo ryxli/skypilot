@@ -3138,7 +3138,8 @@ async def logs(
         request_cluster_name=cluster_job_body.cluster_name,
         auth_user=request.state.auth_user,
     )
-    task = executor.execute_request_in_coroutine(request_task)
+    output = stream_utils.RequestOutputPipe()
+    task = executor.execute_request_in_coroutine(request_task, output=output)
     background_tasks.add_task(task.cancel)
     # TODO(zhwu): This makes viewing logs in browser impossible. We should adopt
     # the same approach as /stream.
@@ -3147,6 +3148,7 @@ async def logs(
         logs_path=request_task.log_path,
         background_tasks=background_tasks,
         kill_request_on_disconnect=False,
+        output=output,
     )
 
 
