@@ -77,10 +77,13 @@ _background_tasks_lock: asyncio.Lock = asyncio.Lock()
 
 # Live external-link polling cadence/cap. A matching URL is printed early in a
 # run, so we attempt extraction roughly once a minute and give up after a
-# bounded number of tries; the terminal-state log scan is the guarantee. This
-# bounds SSH round-trips on non-gRPC clusters (one job-queue read per attempt).
+# bounded number of tries; the terminal-state log scan is the guarantee.
 _LIVE_LINK_POLL_EVERY = 4  # ~1 attempt per 4 status polls (~60s)
 _LIVE_LINK_MAX_ATTEMPTS = 30  # give up live updates after ~30 attempts
+# Without gRPC (e.g. Slurm) each attempt is an SSH round trip that runs a
+# remote command in the job, so poll 4x less often over the same window.
+_LIVE_LINK_SSH_POLL_EVERY = 16  # ~4 min
+_LIVE_LINK_SSH_MAX_ATTEMPTS = 8
 
 # Random spread of each status-check gap in the monitor loop, as a fraction of
 # JOB_STATUS_CHECK_GAP_SECONDS. Without it, monitor loops that start together
@@ -1601,6 +1604,8 @@ class JobController:
         live_link_done = False
         live_link_attempts = 0
         live_link_poll_counter = 0
+        # Whether link reads go over SSH (no gRPC); resolved on first use.
+        live_link_over_ssh: Optional[bool] = None
         first_status_check = True
         # The last runtime observation persisted for this task, which the
         # runtime receives as `previous`. It is read from the database before
@@ -1720,10 +1725,27 @@ class JobController:
                 # matching URL does not trigger a job-queue read on every poll
                 # (which is an SSH round-trip on non-gRPC clusters).
                 if (job_status is not None and not job_status.is_terminal() and
+                        not live_link_done and live_link_over_ssh is None and
+                        cluster_name is not None):
+                    link_handle = runtime_handle or await asyncio.to_thread(
+                        global_user_state.get_handle_from_cluster_name,
+                        cluster_name)
+                    live_link_over_ssh = (
+                        isinstance(
+                            link_handle,
+                            cloud_vm_ray_backend.CloudVmRayResourceHandle) and
+                        not link_handle.is_grpc_enabled_with_flag)
+                if live_link_over_ssh:
+                    poll_every = _LIVE_LINK_SSH_POLL_EVERY
+                    max_attempts = _LIVE_LINK_SSH_MAX_ATTEMPTS
+                else:
+                    poll_every = _LIVE_LINK_POLL_EVERY
+                    max_attempts = _LIVE_LINK_MAX_ATTEMPTS
+                if (job_status is not None and not job_status.is_terminal() and
                         not live_link_done and
-                        live_link_attempts < _LIVE_LINK_MAX_ATTEMPTS):
+                        live_link_attempts < max_attempts):
                     live_link_poll_counter += 1
-                    if live_link_poll_counter % _LIVE_LINK_POLL_EVERY == 1:
+                    if live_link_poll_counter % poll_every == 1:
                         live_link_attempts += 1
                         live_link_done = await self._update_live_log_links(
                             task_id, cluster_name, job_id_on_pool_cluster,
