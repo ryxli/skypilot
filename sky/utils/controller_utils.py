@@ -1483,7 +1483,7 @@ MAX_JOBS_PER_WORKER = 200
 MAX_CONTROLLERS = 512 // LAUNCHES_PER_WORKER
 # Limit the number of jobs that can be running at once on the entire jobs
 # controller cluster. It's hard to handle cancellation of more than 2000 jobs at
-# once.
+# once. ENV_VAR_SERVER_MAX_RUNNING_JOBS overrides it.
 # TODO(cooperc): Once we eliminate static bottlenecks (e.g. sqlite), remove this
 # hardcoded max limit.
 MAX_TOTAL_RUNNING_JOBS = 2000
@@ -1791,6 +1791,23 @@ def get_number_of_jobs_controllers() -> int:
     return min(
         MAX_CONTROLLERS,
         _get_parallelism(pool=True, raw_resource_per_unit=JOB_WORKER_MEMORY_MB))
+
+
+def max_total_running_jobs() -> int:
+    """Jobs all controller processes may run at once.
+
+    Raises:
+        ValueError: if the environment sets it to a non-integer or below 1.
+    """
+    explicit = server_config.explicit_process_count(
+        constants.ENV_VAR_SERVER_MAX_RUNNING_JOBS, minimum=1)
+    return MAX_TOTAL_RUNNING_JOBS if explicit is None else explicit
+
+
+def max_jobs_per_controller() -> int:
+    """Jobs one controller process may run: its share of the total."""
+    return min(MAX_JOBS_PER_WORKER,
+               max_total_running_jobs() // get_number_of_jobs_controllers())
 
 
 @annotations.lru_cache(scope='global', maxsize=1)

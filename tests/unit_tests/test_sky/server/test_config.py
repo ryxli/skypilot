@@ -411,6 +411,24 @@ def test_explicit_worker_counts_flow_into_controller_budget(
     assert (derived, pinned) == (17, 37)
 
 
+def test_max_jobs_per_controller_takes_a_share_of_the_total(monkeypatch):
+    monkeypatch.setattr(controller_utils, 'get_number_of_jobs_controllers',
+                        lambda: 32)
+    env = skylet_constants.ENV_VAR_SERVER_MAX_RUNNING_JOBS
+    monkeypatch.delenv(env, raising=False)
+    assert controller_utils.max_jobs_per_controller() == 2000 // 32
+    monkeypatch.setenv(env, '4000')
+    assert controller_utils.max_jobs_per_controller() == 125
+    # MAX_JOBS_PER_WORKER still bounds one process.
+    monkeypatch.setenv(env, '100000')
+    assert controller_utils.max_jobs_per_controller() == (
+        controller_utils.MAX_JOBS_PER_WORKER)
+    for invalid in ('0', 'many'):
+        monkeypatch.setenv(env, invalid)
+        with pytest.raises(ValueError):
+            controller_utils.max_total_running_jobs()
+
+
 def test_parallel_size_long():
     # Test with insufficient memory
     cpu_count = 4
