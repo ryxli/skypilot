@@ -512,10 +512,8 @@ def _pool_capacity() -> Optional[Tuple[int, int]]:
     if not controller_utils.effective_jobs_consolidation_mode():
         return None
     controllers = max(controller_utils.get_number_of_jobs_controllers(), 1)
-    _POOL_CAPACITY = (
-        controllers * controller_utils.LAUNCHES_PER_WORKER, controllers *
-        min(controller_utils.MAX_JOBS_PER_WORKER,
-            controller_utils.MAX_TOTAL_RUNNING_JOBS // controllers))
+    _POOL_CAPACITY = (controllers * controller_utils.LAUNCHES_PER_WORKER,
+                      controllers * controller_utils.max_jobs_per_controller())
     return _POOL_CAPACITY
 
 

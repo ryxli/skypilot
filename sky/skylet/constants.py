@@ -988,6 +988,18 @@ ENV_VAR_SERVER_DB_CONNECTION_POOL_SIZE = (
 ENV_VAR_SERVER_DB_CONNECTION_POOL_MAX_OVERFLOW = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}DB_CONNECTION_POOL_MAX_OVERFLOW')
 
+# The pool size and burst of each consolidated jobs-controller process, in
+# place of ENV_VAR_SERVER_DB_CONNECTION_POOL_SIZE and _MAX_OVERFLOW, which then
+# size only the API server's own processes. A controller runs up to
+# MAX_JOBS_PER_WORKER jobs whose state queries share one pool, so it usually
+# needs more than a request worker. Unset, a controller uses the server's
+# values.
+ENV_VAR_SERVER_JOBS_CONTROLLER_DB_CONNECTION_POOL_SIZE = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}JOBS_CONTROLLER_DB_CONNECTION_POOL_SIZE')
+ENV_VAR_SERVER_JOBS_CONTROLLER_DB_CONNECTION_POOL_MAX_OVERFLOW = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}'
+    'JOBS_CONTROLLER_DB_CONNECTION_POOL_MAX_OVERFLOW')
+
 # Explicit sizes for the API server's long and short executor pools and, in
 # consolidation mode, its jobs-controller pool, in place of the counts the
 # server derives from CPU and memory (`sky.server.config.compute_server_config`,
@@ -1012,6 +1024,10 @@ ENV_VAR_SERVER_LONG_WORKERS = f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}LONG_WORKERS'
 ENV_VAR_SERVER_SHORT_WORKERS = f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}SHORT_WORKERS'
 ENV_VAR_SERVER_JOBS_CONTROLLERS = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}JOBS_CONTROLLERS')
+# Managed jobs all controller processes may run at once, in place of
+# `controller_utils.MAX_TOTAL_RUNNING_JOBS`. Each process takes an equal share.
+ENV_VAR_SERVER_MAX_RUNNING_JOBS = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}MAX_RUNNING_JOBS')
 # Memory one API server (uvicorn) worker process is expected to hold, in GB,
 # overriding the built-in estimate. Used only with
 # SKYPILOT_MEMORY_AWARE_WORKER_SIZING; raise it when requests run in the
