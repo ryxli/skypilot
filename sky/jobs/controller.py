@@ -1760,6 +1760,12 @@ class JobController:
             if runtime_recovery is not None:
                 job_status = runtime_recovery.job_status
                 phase = runtime_recovery.phase
+                # A node the last running observation did not list was added
+                # by the runtime in place, without a recovery of this task.
+                joined_nodes = (set() if runtime_cursor is None or
+                                runtime_cursor.nodes is None else
+                                set(runtime_recovery.nodes or
+                                    ()) - set(runtime_cursor.nodes))
                 runtime_cursor = await managed_job_state.observe_runtime_async(
                     self._job_id,
                     task_id,
@@ -1793,6 +1799,24 @@ class JobController:
                     else:
                         # The runtime answered with a live job.
                         await _record_reattach_if_pending()
+                        if (on_recovery is not None and joined_nodes and phase
+                                == managed_job_runtime.RuntimePhase.RUNNING):
+                            # Job Groups: a node replaced in place has no
+                            # in-group networking, since only the launch and
+                            # a recovery set it up. The task itself is
+                            # healthy, so a failed setup is logged, not
+                            # raised: the next joined node sets it up again.
+                            logger.info(
+                                f'Task {task_id} gained node(s) '
+                                f'{sorted(joined_nodes)} in place; setting '
+                                'up Job Group networking again.')
+                            try:
+                                await on_recovery()
+                            except exceptions.ClusterSetUpError as e:
+                                logger.error(
+                                    'Job Group networking setup after an '
+                                    'in-place node replacement failed: '
+                                    f'{common_utils.format_exception(e)}')
                     force_transit_to_recovering = False
                     continue
 

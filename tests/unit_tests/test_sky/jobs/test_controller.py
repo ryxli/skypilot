@@ -2384,6 +2384,70 @@ class TestUserJobStatusClassification:
         assert 'user program failure' not in failure_reason
         assert 'sky jobs logs --controller' in failure_reason
 
+    @pytest.mark.asyncio
+    async def test_a_node_replaced_in_place_gets_group_networking(self):
+        """A runtime that replaces a node without a recovery of the task
+        (its node list shrinks, then grows) triggers the Job Group
+        networking setup once, when the node is back."""
+
+        controller = self._make_controller()
+        runtime = controller_module.managed_job_runtime
+
+        def observed(nodes, status=job_lib.JobStatus.RUNNING):
+            return runtime.RuntimeObservation(runtime_id='k8s:1',
+                                              restart_count=0,
+                                              job_status=status,
+                                              nodes=nodes)
+
+        observations = [
+            observed(['head', 'worker1', 'worker2']),
+            observed(['head', 'worker2']),
+            observed(['head', 'worker2', 'worker1']),
+            observed(['head', 'worker2', 'worker1']),
+            observed(['head', 'worker2', 'worker1'], job_lib.JobStatus.FAILED),
+        ]
+
+        async def persisted(job_id, task_id, observation, **kwargs):
+            return runtime.RuntimeCursor('k8s:1', nodes=observation.nodes)
+
+        on_recovery = AsyncMock()
+        executor = MagicMock()
+        executor.should_restart_on_failure.return_value = False
+        executor.max_restarts_on_errors = 0
+        mock_task = MagicMock()
+        mock_task.name = 'trainer'
+        mock_task.num_nodes = 3
+        with patch.object(runtime, 'is_registered', return_value=True), \
+             patch.object(runtime, 'observes_recovery', return_value=True), \
+             patch.object(runtime, 'get_recovery_status',
+                          side_effect=observations), \
+             patch.object(controller_module.global_user_state,
+                          'get_handle_from_cluster_name',
+                          return_value=MagicMock()), \
+             patch.object(managed_job_state, 'get_runtime_cursor_async',
+                          new=AsyncMock(return_value=None)), \
+             patch.object(managed_job_state, 'observe_runtime_async',
+                          new=AsyncMock(side_effect=persisted)), \
+             patch.object(managed_job_state,
+                          'get_runtime_user_restarts_async',
+                          new=AsyncMock(return_value=0)), \
+             patch('asyncio.sleep', new=AsyncMock()), \
+             patch('sky.backends.backend_utils.async_check_network_connection',
+                   new=AsyncMock()), \
+             patch('sky.jobs.utils.try_to_get_job_end_time',
+                   return_value=12345.0), \
+             patch('sky.backends.backend_utils.refresh_cluster_status_handle',
+                   return_value=(status_lib.ClusterStatus.UP, MagicMock())), \
+             patch('sky.jobs.state.set_failed_async', new=AsyncMock()):
+            await controller._monitor_one_task(task_id=0,
+                                               task=mock_task,
+                                               cluster_name='trainer-1',
+                                               executor=executor,
+                                               callback_func=MagicMock(),
+                                               on_recovery=on_recovery)
+
+        on_recovery.assert_awaited_once()
+
 
 class TestUserJobFailureRecoveryEventReason:
     """The RECOVERING job event must state the real trigger.
