@@ -185,10 +185,13 @@ async def logs(
         auth_user=request.state.auth_user,
     )
     kill_request_on_disconnect = False
+    output = None
     if schedule_type == api_requests.ScheduleType.SHORT:
         # For short request, run in the coroutine to avoid blocking
         # short workers.
-        task = executor.execute_request_in_coroutine(request_task)
+        output = stream_utils.RequestOutputPipe()
+        task = executor.execute_request_in_coroutine(request_task,
+                                                     output=output)
         # Cancel the coroutine after the request is done or client disconnects
         background_tasks.add_task(task.cancel)
     else:
@@ -202,6 +205,7 @@ async def logs(
         logs_path=request_task.log_path,
         background_tasks=background_tasks,
         kill_request_on_disconnect=kill_request_on_disconnect,
+        output=output,
     )
 
 

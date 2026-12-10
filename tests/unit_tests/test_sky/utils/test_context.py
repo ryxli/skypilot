@@ -3,6 +3,7 @@
 import asyncio
 import os
 import pathlib
+import sys
 import tempfile
 import threading
 from unittest import mock
@@ -388,3 +389,17 @@ def test_contextual_decorator():
     # Parent remains unchanged by child's mutations
     assert parent.env_overrides.get('K') == 'v1'
     assert 'NEW' not in parent.env_overrides
+
+
+def test_a_redirected_stream_is_shared_and_left_open(ctx, tmp_path):
+    """Copies write to the same stream, and neither restoring nor cleanup
+    closes it: its owner does."""
+    with open(tmp_path / 'out.log', 'w', encoding='utf-8') as stream:
+        assert ctx.redirect_log(stream) is None
+        copy = ctx.copy()
+        assert copy.output_stream(sys.stdout) is stream
+
+        copy.cleanup()
+        ctx.redirect_log(None)
+
+        assert not stream.closed

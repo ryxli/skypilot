@@ -12,7 +12,8 @@ import subprocess
 import sys
 import threading
 from typing import (Any, Callable, Coroutine, Dict, Iterator, List,
-                    MutableMapping, Optional, TextIO, TYPE_CHECKING, TypeVar)
+                    MutableMapping, Optional, TextIO, TYPE_CHECKING, TypeVar,
+                    Union)
 
 from typing_extensions import ParamSpec
 
@@ -69,6 +70,8 @@ class SkyPilotContext(object):
         self._canceled = asyncio.Event()
         self._log_file = None
         self._log_file_handle = None
+        # False when the handle is a stream passed in by the caller.
+        self._owns_log_file_handle = False
         self.env_overrides = {}
         self.config_context = None
         self.request_context = None
@@ -127,12 +130,14 @@ class SkyPilotContext(object):
                 pass
 
     def redirect_log(
-            self, log_file: Optional[pathlib.Path]) -> Optional[pathlib.Path]:
+        self, log_file: Optional[Union[pathlib.Path, TextIO]]
+    ) -> Optional[Union[pathlib.Path, TextIO]]:
         """Redirect the stdout and stderr of current context to a file.
 
         Args:
-            log_file: The log file to redirect to. If None, the stdout and
-            stderr will be restored to the original streams.
+            log_file: The log file to redirect to, or an open stream, which
+            stays open and is shared with copies of this context. If None,
+            the stdout and stderr will be restored to the original streams.
 
         Returns:
             The old log file, or None if the stdout and stderr were not
@@ -140,12 +145,18 @@ class SkyPilotContext(object):
         """
         original_log_file = self._log_file
         original_log_handle = self._log_file_handle
+        original_owned = self._owns_log_file_handle
         if log_file is None:
             self._log_file_handle = None
-        else:
+            self._owns_log_file_handle = False
+        elif isinstance(log_file, (str, os.PathLike)):
             self._log_file_handle = open(log_file, 'a', encoding='utf-8')
+            self._owns_log_file_handle = True
+        else:
+            self._log_file_handle = log_file
+            self._owns_log_file_handle = False
         self._log_file = log_file
-        if original_log_handle is not None:
+        if original_log_handle is not None and original_owned:
             original_log_handle.close()
         return original_log_file
 
@@ -161,9 +172,9 @@ class SkyPilotContext(object):
 
     def cleanup(self):
         """Clean up the context."""
-        if self._log_file_handle is not None:
+        if self._log_file_handle is not None and self._owns_log_file_handle:
             self._log_file_handle.close()
-            self._log_file_handle = None
+        self._log_file_handle = None
 
     def set_var(self, key: str, value: Any):
         self.vars[key] = value
@@ -182,7 +193,8 @@ class SkyPilotContext(object):
         """Create a copy of the context.
 
         Changes to the current context after this call will not affect the copy.
-        The new context will get its own handle/fd for the log file.
+        The new context will get its own handle/fd for a log file, and shares a
+        redirected stream.
         The new context will get an independent copy of the env var overrides.
         The new context will get an independent copy of the config context.
         Cancellation of the current context will not be propagated to the copy.

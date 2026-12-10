@@ -114,7 +114,8 @@ async def tail_logs(
         request_cluster_name=common.SKY_SERVE_CONTROLLER_NAME,
         auth_user=request.state.auth_user,
     )
-    task = executor.execute_request_in_coroutine(request_task)
+    output = stream_utils.RequestOutputPipe()
+    task = executor.execute_request_in_coroutine(request_task, output=output)
     # Cancel the coroutine after the request is done or client disconnects
     background_tasks.add_task(task.cancel)
     return stream_utils.stream_response_for_long_request(
@@ -122,6 +123,7 @@ async def tail_logs(
         logs_path=request_task.log_path,
         background_tasks=background_tasks,
         kill_request_on_disconnect=False,
+        output=output,
     )
 
 

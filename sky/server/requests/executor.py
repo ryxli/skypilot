@@ -87,6 +87,8 @@ from sky.workspaces import core as workspaces_core
 if typing.TYPE_CHECKING:
     import types
 
+    from sky.server import stream_utils
+
 # pylint: disable=ungrouped-imports
 if sys.version_info >= (3, 10):
     from typing import ParamSpec
@@ -1643,16 +1645,20 @@ def check_request_thread_executor_available() -> None:
 
 
 def execute_request_in_coroutine(
-        request: api_requests.Request) -> CoroutineTask:
+        request: api_requests.Request,
+        output: Optional['stream_utils.RequestOutputPipe'] = None
+) -> CoroutineTask:
     """Execute a request in current event loop.
 
     Args:
         request: The request to execute.
+        output: Where the request's output goes instead of its request log.
 
     Returns:
         A CoroutineTask handle to operate the background task.
     """
-    task = asyncio.create_task(_execute_request_coroutine(request))
+    task = asyncio.create_task(
+        _execute_request_coroutine(request, output=output))
     return CoroutineTask(task)
 
 
@@ -1695,7 +1701,8 @@ def _caller_execution(request_id: str, caller: caller_usage.Caller,
 async def _execute_request_coroutine(
         request: api_requests.Request,
         ignore_return_value: bool = False,
-        on_executor_exhausted: Optional[Callable[[], Awaitable[None]]] = None):
+        on_executor_exhausted: Optional[Callable[[], Awaitable[None]]] = None,
+        output: Optional['stream_utils.RequestOutputPipe'] = None):
     """Execute a request in current event loop.
 
     Similar to _request_execution_wrapper, but executed as coroutine in current
@@ -1707,10 +1714,19 @@ async def _execute_request_coroutine(
         ignore_return_value: If True, the return value is not stored.
         on_executor_exhausted: Called instead of failing the request when the
             request thread executor has no free thread.
+        output: Where the request's output goes instead of its request log.
+            It is closed before the request's status is set, so its reader
+            has all of the output once it sees EOF.
     """
     context.initialize()
     ctx = context.get()
     assert ctx is not None, 'Context is not initialized'
+
+    def end_unwritten_output() -> None:
+        # Nothing was written, so closing on the event loop cannot block.
+        if output is not None:
+            output.close_writer()
+
     request_id = request.request_id
     status = api_requests.RequestStatus
     claim = asyncio.ensure_future(
@@ -1722,14 +1738,17 @@ async def _execute_request_coroutine(
         # The claim may still commit RUNNING; let it settle first.
         await asyncio.wait({claim})
         await api_requests.set_request_cancelled_async(request_id)
+        end_unwritten_output()
         return
     except Exception as e:  # pylint: disable=broad-except
         logger.error(f'Failed to start request {request_id}: '
                      f'{common_utils.format_exception(e)}')
         await api_requests.set_request_failed_async(request_id, e)
+        end_unwritten_output()
         return
     if not claimed:
         logger.info(f'Request {request_id} is no longer executable, skipping')
+        end_unwritten_output()
         return
     logger.info(f'Executing request {request_id} in coroutine')
     func = request.entrypoint
@@ -1737,14 +1756,31 @@ async def _execute_request_coroutine(
     caller = _caller_of(request.user_id, request_body)
     _maybe_observe_request_pending(request)
     # Redirect stdout and stderr to the request log path.
-    original_output = ctx.redirect_log(request.log_path)
+    original_output = ctx.redirect_log(
+        request.log_path if output is None else output.writer)
+    if output is not None:
+        # A writer blocked on a full pipe never reaches its cancel check.
+        ctx.register_cancel_callback(output.abort)
+    kwargs = request_body.to_kwargs()
+
+    def run_then_end_output() -> Any:
+        try:
+            return _execute_with_config_override(func, request_body, request_id,
+                                                 request.name, caller,
+                                                 request.schedule_type.value,
+                                                 **kwargs)
+        finally:
+            if output is not None:
+                # Here rather than on the event loop: the flush blocks while
+                # the pipe is full, until the reader on the loop drains it.
+                output.close_writer()
+
     try:
         fut: asyncio.Future = context_utils.to_thread_with_executor(
-            get_request_thread_executor(), _execute_with_config_override, func,
-            request_body, request_id, request.name, caller,
-            request.schedule_type.value, **request_body.to_kwargs())
+            get_request_thread_executor(), run_then_end_output)
     except Exception as e:  # pylint: disable=broad-except
         ctx.redirect_log(original_output)
+        end_unwritten_output()
         if (on_executor_exhausted is not None and
                 isinstance(e, exceptions.ConcurrentWorkerExhaustedError)):
             try:
@@ -1772,6 +1808,10 @@ async def _execute_request_coroutine(
                 raise RuntimeError('Request not found')
             if req_status.status == api_requests.RequestStatus.CANCELLED:
                 return
+        if output is not None:
+            # The thread closed the output, so no write can block; aborting it
+            # in the finally below would drop what the reader has not read.
+            ctx.unregister_cancel_callback(output.abort)
         try:
             result = await fut
             stored = await api_requests.set_request_succeeded_async(
