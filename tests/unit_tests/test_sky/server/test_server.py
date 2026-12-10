@@ -29,6 +29,7 @@ from sky.schemas.api import responses as api_responses
 from sky.server import common as server_common
 from sky.server import constants as server_constants
 from sky.server import server
+from sky.server import stream_utils
 from sky.server.requests import executor
 from sky.server.requests import payloads
 from sky.skylet import constants
@@ -274,13 +275,17 @@ async def test_logs():
 
         # Verify the executor calls
         mock_prepare_async.assert_called_once()
-        mock_execute.assert_called_once_with(mock_request_task)
+        mock_execute.assert_called_once_with(mock_request_task, output=mock.ANY)
+        # The response streams the pipe the request writes to.
+        output = mock_execute.call_args.kwargs['output']
+        assert isinstance(output, stream_utils.RequestOutputPipe)
         mock_stream.assert_called_once_with(mock.ANY,
                                             mock_request_task.log_path,
                                             mock.ANY,
                                             polling_interval=1,
                                             kill_request_on_disconnect=False,
-                                            discard_log_after_stream=True)
+                                            discard_log_after_stream=True,
+                                            output=output)
 
 
 @mock.patch('sky.utils.context_utils.hijack_sys_attrs')

@@ -2,9 +2,11 @@
 
 import asyncio
 import collections
+import os
 import pathlib
 import random
-from typing import Any, AsyncGenerator, Deque, List, Optional, Set
+from typing import (Any, AsyncGenerator, Deque, List, Optional, Set, TextIO,
+                    Union)
 import zlib
 
 import aiofiles
@@ -56,6 +58,84 @@ _WAITING_STATUS_CHECK_JITTER = 0.4
 # A parked request does not write to its log, so while the request is parked
 # and the log has no new bytes, the tail also reads the file less often.
 _WAITING_IDLE_READ_INTERVAL = 1.0
+
+
+class RequestOutputPipe:
+    """Carries a log tail's output from its request to the streaming response.
+
+    For a log tail that runs in the request that streams it, the request log
+    only bridges the two, and it held a full copy of everything tailed. A pipe
+    holds at most the kernel pipe buffer: when the client reads slowly the
+    writer blocks, which slows the tail to the client instead of growing a
+    file. The writer is a real file object, so code that needs a fileno gets
+    one.
+
+    The reader methods and abort's work run on the event loop that created
+    the pipe; writer, close_writer and abort may be used from any thread.
+    """
+
+    def __init__(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        self._read_fd: Optional[int] = read_fd
+        self._readable: Optional[asyncio.Event] = None
+        self.writer: TextIO = open(write_fd, 'w', encoding='utf-8')  # pylint: disable=consider-using-with
+        self.at_eof = False
+
+    async def read(self, size: int) -> bytes:
+        """Returns the bytes available now; b'' if none yet or at EOF."""
+        if self._read_fd is None:
+            return b''
+        try:
+            data = os.read(self._read_fd, size)
+        except BlockingIOError:
+            return b''
+        if not data:
+            self.at_eof = True
+        return data
+
+    async def wait_readable(self, timeout: float) -> None:
+        """Waits up to ``timeout`` for bytes or EOF."""
+        if self._read_fd is None:
+            return
+        self._readable = asyncio.Event()
+        self._loop.add_reader(self._read_fd, self._readable.set)
+        try:
+            await asyncio.wait_for(self._readable.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self._readable = None
+            # abort() may have closed the fd, and its number may be reused.
+            if self._read_fd is not None:
+                self._loop.remove_reader(self._read_fd)
+
+    def close_writer(self) -> None:
+        """Ends the output; the reader then reads to EOF.
+
+        Flushes, so call it from a thread other than the event loop: a full
+        pipe blocks the flush until the reader, on the loop, drains it.
+        """
+        try:
+            self.writer.close()
+        except BrokenPipeError:
+            # The reader was aborted; close() still released the fd.
+            pass
+
+    def abort(self) -> None:
+        """Stops the stream: blocked and later writes raise BrokenPipeError."""
+        self._loop.call_soon_threadsafe(self._close_reader)
+
+    def _close_reader(self) -> None:
+        if self._read_fd is None:
+            return
+        self._loop.remove_reader(self._read_fd)
+        os.close(self._read_fd)
+        self._read_fd = None
+        self.at_eof = True
+        if self._readable is not None:
+            self._readable.set()
 
 
 class _StatusCheckInterval:
@@ -228,7 +308,8 @@ async def log_streamer(
     tail: Optional[int] = None,
     follow: bool = True,
     cluster_name: Optional[str] = None,
-    polling_interval: float = DEFAULT_POLL_INTERVAL
+    polling_interval: float = DEFAULT_POLL_INTERVAL,
+    output: Optional[RequestOutputPipe] = None,
 ) -> AsyncGenerator[str, None]:
     """Streams the logs of a request, and never dies silently doing it.
 
@@ -246,7 +327,7 @@ async def log_streamer(
     try:
         async for chunk in _log_stream_chunks(request_id, log_path, plain_logs,
                                               tail, follow, cluster_name,
-                                              polling_interval):
+                                              polling_interval, output):
             # `bool(chunk)`, not True: `gzipped()` one layer up counts bytes
             # for the same decision, and an empty chunk would make the two
             # disagree -- a marker emitted here while gzip still saw nothing,
@@ -363,6 +444,7 @@ async def _log_stream_chunks(
     follow: bool,
     cluster_name: Optional[str],
     polling_interval: float,
+    output: Optional[RequestOutputPipe] = None,
 ) -> AsyncGenerator[str, None]:
     """Streams the logs of a request.
 
@@ -377,6 +459,8 @@ async def _log_stream_chunks(
         follow: Whether to follow the log file.
         cluster_name: The cluster name to check status for provision logs.
             If provided and cluster status is UP, streaming will terminate.
+        output: The live output of a log tail running in this request. When
+            set, it is streamed instead of ``log_path``.
     """
 
     if request_id is not None:
@@ -386,6 +470,13 @@ async def _log_stream_chunks(
                 follow=follow,
                 polling_interval=polling_interval):
             yield chunk
+
+    if output is not None:
+        async for chunk in _tail_log_file(output, request_id, plain_logs, tail,
+                                          follow, cluster_name,
+                                          polling_interval):
+            yield chunk
+        return
 
     # worker node provision logs
     if log_path is not None and log_path.is_dir():
@@ -439,7 +530,7 @@ async def _stream_log_file(
 
 
 async def _tail_log_file(
-    f: aiofiles.threadpool.binary.AsyncBufferedReader,
+    f: Union[aiofiles.threadpool.binary.AsyncBufferedReader, RequestOutputPipe],
     request_id: Optional[str] = None,
     plain_logs: bool = False,
     tail: Optional[int] = None,
@@ -523,7 +614,10 @@ async def _tail_log_file(
             since_last_check = current_time - last_status_check_time
             should_check_status = (since_last_check >=
                                    status_check_interval.current)
-            if not follow or final_status is not None:
+            # A pipe at EOF has all of the request's output: its writer closes
+            # before the request's status is set.
+            at_eof = isinstance(f, RequestOutputPipe) and f.at_eof
+            if not follow or at_eof or final_status is not None:
                 # We will only hit this path once, but we should make sure to
                 # check the status so that we display the final request status
                 # if the request is complete.
@@ -562,7 +656,7 @@ async def _tail_log_file(
                     last_waiting_msg = None
                     status_check_interval.reset()
                 if req_status.status > requests_lib.RequestStatus.RUNNING:
-                    if final_status is None:
+                    if final_status is None and not at_eof:
                         final_status = req_status
                         continue
                     if (req_status.status ==
@@ -579,6 +673,8 @@ async def _tail_log_file(
                                 ' cancelled\n')
                         del request_task
                     break
+            if at_eof:
+                break
             if not follow:
                 # The below checks (cluster status, heartbeat) are not needed
                 # for non-follow logs.
@@ -637,7 +733,10 @@ async def _tail_log_file(
                 idle_sleep = max(
                     _IDLE_READ_INTERVAL,
                     min(_WAITING_IDLE_READ_INTERVAL, until_next_check))
-            await asyncio.sleep(idle_sleep)
+            if isinstance(f, RequestOutputPipe):
+                await f.wait_readable(idle_sleep)
+            else:
+                await asyncio.sleep(idle_sleep)
             continue
 
         # Refresh the heartbeat time, this is a trivial optimization for
@@ -722,12 +821,29 @@ async def _discard_log_after_stream(
         await asyncio.shield(cleanup)
 
 
+async def _supervise_tail(
+        stream: AsyncGenerator[str, None],
+        output: Optional[RequestOutputPipe]) -> AsyncGenerator[str, None]:
+    """Yields from a log tail's stream; aborts its live output at the end.
+
+    Aborting makes the tail's later writes fail instead of blocking on a pipe
+    that nobody reads.
+    """
+    try:
+        async for chunk in stream:
+            yield chunk
+    finally:
+        if output is not None:
+            output.abort()
+
+
 def stream_response_for_long_request(
     request_id: str,
     logs_path: pathlib.Path,
     background_tasks: fastapi.BackgroundTasks,
     kill_request_on_disconnect: bool = True,
     discard_log_after_stream: bool = True,
+    output: Optional[RequestOutputPipe] = None,
 ) -> fastapi.responses.StreamingResponse:
     """Stream the logs of a long request.
 
@@ -739,6 +855,8 @@ def stream_response_for_long_request(
 
     Args:
         discard_log_after_stream: Set False to keep the request log.
+        output: The pipe a tail running in this request writes to; see
+            RequestOutputPipe. None streams the request log.
     """
     return stream_response(
         request_id,
@@ -747,6 +865,7 @@ def stream_response_for_long_request(
         polling_interval=LONG_REQUEST_POLL_INTERVAL,
         kill_request_on_disconnect=kill_request_on_disconnect,
         discard_log_after_stream=discard_log_after_stream,
+        output=output,
     )
 
 
@@ -757,7 +876,9 @@ def stream_response(
     polling_interval: float = DEFAULT_POLL_INTERVAL,
     kill_request_on_disconnect: bool = True,
     discard_log_after_stream: bool = False,
+    output: Optional[RequestOutputPipe] = None,
 ) -> fastapi.responses.StreamingResponse:
+    """Streams a log tail; see stream_response_for_long_request."""
 
     if kill_request_on_disconnect:
 
@@ -770,14 +891,26 @@ def stream_response(
         # https://fastapi.tiangolo.com/tutorial/background-tasks/
         background_tasks.add_task(on_disconnect)
 
-    # Route through LogProvider.
-    # pylint: disable=import-outside-toplevel
-    from sky.server.requests import log_provider as lp
-    stream = lp.get_log_provider().log_stream(request_id=request_id,
-                                              log_path=logs_path,
-                                              polling_interval=polling_interval)
+    if output is None:
+        # Route through LogProvider.
+        # pylint: disable=import-outside-toplevel
+        from sky.server.requests import log_provider as lp
+        stream = lp.get_log_provider().log_stream(
+            request_id=request_id,
+            log_path=logs_path,
+            polling_interval=polling_interval)
+    else:
+        # A live output is never stored, so no LogProvider is involved.
+        stream = log_streamer(request_id=request_id,
+                              polling_interval=polling_interval,
+                              output=output)
     if discard_log_after_stream:
+        # This response is the log's only reader, so the request exists to
+        # serve it, and the stream may stop it.
+        stream = _supervise_tail(stream, output)
         stream = _discard_log_after_stream(stream, request_id)
+    else:
+        assert output is None, 'A live output has no reader but this stream.'
     return fastapi.responses.StreamingResponse(
         stream,
         media_type='text/plain',
