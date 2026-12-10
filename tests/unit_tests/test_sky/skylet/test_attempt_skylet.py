@@ -341,8 +341,9 @@ class TestRestartSkyletOnSlurm:
         # the shell with skylet, so the file holds the real skylet PID.
         assert f'echo $$ > {self.env["pid_file"]}' in spec
         # No gRPC server: it is unauthenticated and the node is shared.
-        assert (f'exec {constants.SKY_PYTHON_CMD} -m sky.skylet.skylet '
-                f'--no-grpc >> {self.env["log_file"]} 2>&1') in spec
+        assert (
+            f'exec {constants.SKY_PYTHON_CMD} -m sky.skylet.skylet '
+            f'--no-grpc --schedule-fifo >> {self.env["log_file"]} 2>&1') in spec
         assert '--port' not in spec
         # Atomic write: no temp file left behind.
         assert not self.start_file.with_suffix(self.start_file.suffix +
