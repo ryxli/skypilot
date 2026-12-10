@@ -282,13 +282,15 @@ class JobScheduler:
     """Base class for job scheduler"""
 
     @init_db
-    def queue(self, job_id: int, cmd: str) -> None:
+    def queue(self, job_id: int, cmd: str, schedule: bool = True) -> None:
+        """Queues a job; with schedule, starts it from this process."""
         assert _DB is not None
         _DB.cursor.execute('INSERT INTO pending_jobs VALUES (?,?,?,?)',
                            (job_id, cmd, 0, int(time.time())))
         _DB.conn.commit()
         set_status(job_id, JobStatus.PENDING)
-        self.schedule_step()
+        if schedule:
+            self.schedule_step()
 
     @init_db
     def remove_job_no_lock(self, job_id: int) -> None:
@@ -587,6 +589,42 @@ def get_status(job_id: int) -> Optional[JobStatus]:
     # pylint: disable=abstract-class-instantiated
     with filelock.FileLock(_get_lock_path(job_id)):
         return get_status_no_lock(job_id)
+
+
+def wake_skylet_scheduler() -> bool:
+    """Asks the running skylet to start queued jobs now.
+
+    Returns False when no skylet is listening (one that predates the FIFO, or
+    none running); the caller then has to start the job itself.
+    """
+    fifo_path = runtime_utils.get_runtime_dir_path(
+        constants.SKYLET_SCHEDULE_FIFO)
+    try:
+        # A non-blocking open for writing fails with ENXIO without a reader.
+        fifo_fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        os.write(fifo_fd, b'\0')
+    except BlockingIOError:
+        pass  # The FIFO is full, so a wake-up is already pending.
+    finally:
+        os.close(fifo_fd)
+    return True
+
+
+def queue_job_on_skylet(job_id: int, cmd: str) -> None:
+    """Queues a job for skylet to start, so the job outlives this process.
+
+    Used on Slurm, where this runs in a short-lived srun step whose cgroup is
+    killed when the step ends. If no skylet listens, starts the job here and
+    blocks until it finishes, which keeps the step and the job alive.
+    """
+    scheduler.queue(job_id, cmd, schedule=False)
+    if wake_skylet_scheduler():
+        return
+    scheduler.schedule_step()
+    wait_for_job_completion(job_id)
 
 
 def wait_for_job_completion(job_id: int, poll_interval: float = 1.0) -> None:
@@ -1350,11 +1388,15 @@ class JobLibCodeGen:
         return cls._build(code)
 
     @classmethod
-    def wait_for_job(cls, job_id: int) -> str:
+    def queue_job_on_skylet(cls, job_id: int, cmd: str) -> str:
+        # Older runtimes lack queue_job_on_skylet: queue, start and wait here
+        # as before. The code runs as ';'-joined statements, so this has to be
+        # one expression.
         code = [
-            # TODO(kevin): backward compatibility, remove in 0.13.0.
-            (f'job_lib.wait_for_job_completion({job_id!r}) if '
-             'hasattr(job_lib, "wait_for_job_completion") else None'),
+            (f'job_lib.queue_job_on_skylet({job_id!r}, {cmd!r}) if '
+             'hasattr(job_lib, "queue_job_on_skylet") else '
+             f'(job_lib.scheduler.queue({job_id!r}, {cmd!r}), '
+             f'job_lib.wait_for_job_completion({job_id!r}))'),
         ]
         return cls._build(code)
 
