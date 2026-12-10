@@ -467,6 +467,10 @@ async def _tail_log_file(
     # The last parked-state message pushed to this stream; see the WAITING
     # branch in the status check below.
     last_waiting_msg: Optional[str] = None
+    # The request's status once it is seen finished. Its last output can land
+    # after the empty read that preceded the status check, so the tail reads
+    # once more and then reuses this final status.
+    final_status: Optional[requests_lib.StatusWithMsg] = None
 
     # Buffer the lines in memory and flush them in chunks to improve log
     # tailing throughput.
@@ -519,15 +523,18 @@ async def _tail_log_file(
             since_last_check = current_time - last_status_check_time
             should_check_status = (since_last_check >=
                                    status_check_interval.current)
-            if not follow:
+            if not follow or final_status is not None:
                 # We will only hit this path once, but we should make sure to
                 # check the status so that we display the final request status
                 # if the request is complete.
                 should_check_status = True
             if request_id is not None and should_check_status:
                 last_status_check_time = current_time
-                req_status = await requests_lib.get_request_status_async(
-                    request_id, include_msg=True)
+                if final_status is None:
+                    req_status = await requests_lib.get_request_status_async(
+                        request_id, include_msg=True)
+                else:
+                    req_status = final_status
                 if req_status is None:
                     # The record vanished (e.g. deleted while streaming); the
                     # loop below dereferences it more than once.
@@ -555,6 +562,9 @@ async def _tail_log_file(
                     last_waiting_msg = None
                     status_check_interval.reset()
                 if req_status.status > requests_lib.RequestStatus.RUNNING:
+                    if final_status is None:
+                        final_status = req_status
+                        continue
                     if (req_status.status ==
                             requests_lib.RequestStatus.CANCELLED):
                         request_task = await requests_lib.get_request_async(
