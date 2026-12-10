@@ -308,13 +308,13 @@ working.
 
 Under ``NONE``, these do not work:
 
-- Autodown (``sky launch --down``, ``sky autostop --down``). A cluster tears
-  itself down through the Kubernetes API, so SkyPilot refuses autodown at
-  launch. Use ``sky down`` instead. Managed jobs still run: the jobs controller
-  tears their clusters down, and skips the idle autodown it would otherwise set
-  on them as a safeguard.
 - ``kubectl`` or ``sky`` run inside a pod against the cluster's own Kubernetes
   API. Removing that access is the purpose of ``NONE``.
+
+Autodown (``sky launch --down``, ``sky autostop --down``) still works: a pod
+cannot delete itself, so the API server's status refresh tears the cluster down
+once it is idle. Managed jobs: the jobs controller tears their clusters down,
+and skips the idle autodown it would otherwise set on them as a safeguard.
 
 SkyPilot also refuses a ``pod_config`` that would give the pods a token back:
 ``spec.serviceAccountName``, ``spec.serviceAccount``,
