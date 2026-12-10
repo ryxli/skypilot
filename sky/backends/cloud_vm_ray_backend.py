@@ -4409,21 +4409,19 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             # Do not use &>, which is not POSIX and may not work.
             # Note that the order of ">filename 2>&1" matters.
             f'> {remote_log_path} 2>&1')
-        code = job_lib.JobLibCodeGen.queue_job(job_id, job_submit_cmd)
-
-        # For Slurm, we need to wait for the job to complete before exiting,
-        # because Slurm's proctrack/cgroup kills all processes when the srun
-        # job step ends, including child processes launched as a separate
-        # process group.
-        # So this keeps srun alive so the job driver process that was spawned
-        # (and runs in the background) by job_lib.JobScheduler.schedule_step()
-        # does not get killed.
+        # On Slurm this runs in a short-lived srun step, and proctrack/cgroup
+        # kills everything in a step when it ends, including a job driver
+        # started there in its own process group. Skylet runs in a step that
+        # lives as long as the allocation, so it starts the driver. Older
+        # runtimes start it here and hold the step open until the job ends.
         # Note: proctrack/cgroup is enabled by default on Nebius' Managed
         # Soperator.
         is_slurm = isinstance(handle.launched_resources.cloud, clouds.Slurm)
         if is_slurm:
-            wait_code = job_lib.JobLibCodeGen.wait_for_job(job_id)
-            code = code + ' && ' + wait_code
+            code = job_lib.JobLibCodeGen.queue_job_on_skylet(
+                job_id, job_submit_cmd)
+        else:
+            code = job_lib.JobLibCodeGen.queue_job(job_id, job_submit_cmd)
 
         job_submit_cmd = ' && '.join([mkdir_code, create_script_code, code])
 
