@@ -55,8 +55,13 @@ def _is_inside_slurm_cluster() -> bool:
             os.path.join('.sky', _SLURM_MARKER_FILE)))
 
 
-def _start_skylet_via_keeper(port: int) -> None:
-    """Write the start spec and wait for the keeper to start skylet."""
+def _start_skylet_via_keeper() -> None:
+    """Write the start spec and wait for the keeper to start skylet.
+
+    Skylet runs without its gRPC server: the server has no authentication and
+    would listen on a compute node other users' jobs share, letting them run
+    commands as this cluster's user. Clients reach a Slurm skylet over srun.
+    """
     launch_env = _serialize_launch_env()
     start_spec = (
         '#!/bin/bash\n'
@@ -65,7 +70,7 @@ def _start_skylet_via_keeper(port: int) -> None:
         # exec preserves $$, so the PID file records skylet itself.
         f'echo $$ > {PID_FILE}\n'
         f'exec {constants.SKY_PYTHON_CMD} -m sky.skylet.skylet '
-        f'--port={port} >> {SKYLET_LOG_FILE} 2>&1\n')
+        f'--no-grpc >> {SKYLET_LOG_FILE} 2>&1\n')
     # The spec may contain secrets.
     # Create it as 0600 before writing. os.replace preserves the mode.
     tmp_file = START_FILE + '.tmp'
@@ -217,24 +222,25 @@ def restart_skylet():
     except OSError:
         pass  # Best effort cleanup
 
-    # TODO(kevin): Handle race conditions here. They happen where several
-    # clusters share one network namespace: on Slurm, and on Kubernetes under
-    # hostNetwork for a pod created before the server assigned skylet a port.
-    assigned = os.environ.get(constants.SKYLET_PORT_ENV_VAR)
-    if assigned:
-        # The server assigned this port (a Kubernetes hostNetwork pod) and
-        # dials exactly it, so drifting to the next free one would hand this
-        # cluster's requests to whatever holds it. Fail instead.
-        port = int(assigned)
-        if not _port_is_free(port):
-            raise RuntimeError(
-                f'skylet port {port}, assigned to this pod, is already in use '
-                'on its node.')
-    else:
-        port = common_utils.find_free_port(constants.SKYLET_GRPC_PORT)
     if on_slurm:
-        _start_skylet_via_keeper(port)
+        _start_skylet_via_keeper()
     else:
+        # TODO(kevin): Handle race conditions here. They happen where several
+        # clusters share one network namespace: on Kubernetes under
+        # hostNetwork for a pod created before the server assigned skylet a
+        # port.
+        assigned = os.environ.get(constants.SKYLET_PORT_ENV_VAR)
+        if assigned:
+            # The server assigned this port (a Kubernetes hostNetwork pod) and
+            # dials exactly it, so drifting to the next free one would hand
+            # this cluster's requests to whatever holds it. Fail instead.
+            port = int(assigned)
+            if not _port_is_free(port):
+                raise RuntimeError(
+                    f'skylet port {port}, assigned to this pod, is already in '
+                    'use on its node.')
+        else:
+            port = common_utils.find_free_port(constants.SKYLET_GRPC_PORT)
         subprocess.run(
             # We have made sure that `attempt_skylet.py` is executed with the
             # skypilot runtime env activated, so that skylet can access the
@@ -244,9 +250,8 @@ def restart_skylet():
             f'>> {SKYLET_LOG_FILE} 2>&1 & echo $! > {PID_FILE}',
             shell=True,
             check=True)
-
-    with open(PORT_FILE, 'w', encoding='utf-8') as pf:
-        pf.write(str(port))
+        with open(PORT_FILE, 'w', encoding='utf-8') as pf:
+            pf.write(str(port))
 
     with open(VERSION_FILE, 'w', encoding='utf-8') as v_f:
         v_f.write(constants.SKYLET_VERSION)

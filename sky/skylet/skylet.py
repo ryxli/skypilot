@@ -133,6 +133,9 @@ def main():
                         default=constants.SKYLET_GRPC_PORT,
                         help=f'gRPC port to listen on (default: '
                         f'{constants.SKYLET_GRPC_PORT})')
+    parser.add_argument('--no-grpc',
+                        action='store_true',
+                        help='Run without the gRPC server.')
     args = parser.parse_args()
 
     # Clear any stale teardown-claim marker from a prior crashed skylet so
@@ -141,13 +144,14 @@ def main():
     if _should_install_preemption_sigterm_handler():
         signal.signal(signal.SIGTERM, _sigterm_handler)
 
-    grpc_server = start_grpc_server(port=args.port)
+    grpc_server = None if args.no_grpc else start_grpc_server(port=args.port)
     try:
         run_event_loop()
     except KeyboardInterrupt:
         logger.info('Shutting down skylet...')
     finally:
-        grpc_server.stop(grace=5)
+        if grpc_server is not None:
+            grpc_server.stop(grace=5)
 
 
 if __name__ == '__main__':

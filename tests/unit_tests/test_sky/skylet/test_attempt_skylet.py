@@ -340,17 +340,16 @@ class TestRestartSkyletOnSlurm:
         # PID-file semantics: the spec shell records $$, then exec replaces
         # the shell with skylet, so the file holds the real skylet PID.
         assert f'echo $$ > {self.env["pid_file"]}' in spec
+        # No gRPC server: it is unauthenticated and the node is shared.
         assert (f'exec {constants.SKY_PYTHON_CMD} -m sky.skylet.skylet '
-                f'--port={constants.SKYLET_GRPC_PORT} '
-                f'>> {self.env["log_file"]} 2>&1') in spec
+                f'--no-grpc >> {self.env["log_file"]} 2>&1') in spec
+        assert '--port' not in spec
         # Atomic write: no temp file left behind.
         assert not self.start_file.with_suffix(self.start_file.suffix +
                                                '.tmp').exists()
         assert not (self.start_file.parent /
                     (self.start_file.name + '.tmp')).exists()
-        # Port/version files written in the usual order.
-        assert self.env['port_file'].read_text() == str(
-            constants.SKYLET_GRPC_PORT)
+        assert not self.env['port_file'].exists()
         assert self.env['version_file'].read_text() == constants.SKYLET_VERSION
 
     def test_removes_stale_spec_before_killing(self, monkeypatch):
