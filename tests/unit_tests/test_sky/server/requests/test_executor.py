@@ -27,6 +27,7 @@ from sky.server import caller_usage
 from sky.server import config as server_config
 from sky.server import constants as server_constants
 from sky.server import daemons as server_daemons
+from sky.server import stream_utils
 from sky.server.auth import loopback
 from sky.server.requests import continue_condition as continue_condition_lib
 from sky.server.requests import executor
@@ -551,6 +552,43 @@ async def test_execute_with_isolated_env_and_config(isolated_database,
         if proc_executor is not None:
             proc_executor.shutdown()
         os.environ.pop('SKYPILOT_TEST_VAR_A', None)
+
+
+_PIPED_LINES = 20_000  # About 200 KB, several times a pipe's buffer.
+
+
+def _print_lines(**kwargs):
+    del kwargs
+    for i in range(_PIPED_LINES):
+        print(f'line {i}')
+
+
+@pytest.mark.asyncio
+async def test_coroutine_output_streams_through_its_pipe(
+        isolated_database, mock_global_user_state, mock_skypilot_config,
+        hijacked_sys_attrs):
+    """All of a coroutine request's output reaches the stream through the
+    pipe, none of it the request log, and the request still succeeds."""
+    request = await executor.prepare_request_async(
+        request_id='piped',
+        request_name='test.piped',
+        request_body=payloads.RequestBody(),
+        func=_print_lines,
+        schedule_type=requests_lib.ScheduleType.SHORT)
+    output = stream_utils.RequestOutputPipe()
+
+    task = executor.execute_request_in_coroutine(request, output=output)
+    streamed = ''.join([
+        chunk async for chunk in stream_utils.log_streamer(
+            request_id='piped', polling_interval=0, output=output)
+    ])
+    await task.task
+
+    lines = [line for line in streamed.splitlines() if line.startswith('line ')]
+    assert lines == [f'line {i}' for i in range(_PIPED_LINES)]
+    assert request.log_path.read_text() == ''
+    finished = requests_lib.get_request('piped')
+    assert finished.status == requests_lib.RequestStatus.SUCCEEDED
 
 
 FAKE_FD_START = 100000
