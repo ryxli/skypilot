@@ -1005,6 +1005,10 @@ ENV_VAR_SERVER_LONG_WORKERS = f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}LONG_WORKERS'
 ENV_VAR_SERVER_SHORT_WORKERS = f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}SHORT_WORKERS'
 ENV_VAR_SERVER_JOBS_CONTROLLERS = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}JOBS_CONTROLLERS')
+# Managed jobs all controller processes may run at once, in place of
+# `controller_utils.MAX_TOTAL_RUNNING_JOBS`. Each process takes an equal share.
+ENV_VAR_SERVER_MAX_RUNNING_JOBS = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}MAX_RUNNING_JOBS')
 # Memory one API server (uvicorn) worker process is expected to hold, in GB,
 # overriding the built-in estimate. Used only with
 # SKYPILOT_MEMORY_AWARE_WORKER_SIZING; raise it when requests run in the

@@ -4824,6 +4824,8 @@ class TestJobCostUnits:
                  patch.object(manager, 'run_job_loop',
                               new=fake_run_job_loop), \
                  patch.object(controller_module.asyncio, 'sleep',
+                              new=fake_sleep), \
+                 patch.object(manager, '_wait_for_capacity',
                               new=fake_sleep):
                 with pytest.raises(self._StopLoop):
                     await manager.monitor_loop()
@@ -4915,6 +4917,65 @@ class TestJobCostUnits:
             await _yield_to_event_loop()
         assert manager.job_costs == {}
         assert manager._claimed_load() == (0, 0)
+        # A loop waiting at the cap wakes now rather than after its timeout.
+        assert manager._capacity_freed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_capped_loop_claims_as_soon_as_a_job_ends(self, tmp_path):
+        manager = ControllerManager('test-uuid')
+        claimed_ids: List[int] = []
+        job_ends: Dict[int, asyncio.Future] = {}
+        second_claim = asyncio.Event()
+
+        async def fake_claim(pid, pid_started_at, **kwargs):
+            del pid, pid_started_at, kwargs
+            claimed_ids.append(len(claimed_ids) + 1)
+            if len(claimed_ids) == 2:
+                second_claim.set()
+            return {'job_id': claimed_ids[-1], 'pool': None}
+
+        async def fake_run_job_loop(job_id, log_file, pool):
+            del log_file, pool
+            job_ends[job_id] = asyncio.get_running_loop().create_future()
+            await job_ends[job_id]
+
+        signal_dir = tmp_path / 'signals'
+        signal_dir.mkdir()
+        tasks_before = set(controller_module._background_tasks)
+        with patch.object(controller_module.controller_utils,
+                          'MAX_TOTAL_RUNNING_JOBS', 1), \
+             patch.object(controller_module.controller_utils,
+                          'LAUNCHES_PER_WORKER', 1000), \
+             patch.object(controller_module.controller_utils,
+                          'get_number_of_jobs_controllers',
+                          return_value=1), \
+             patch.object(jobs_constants, 'CONSOLIDATED_SIGNAL_PATH',
+                          str(signal_dir)), \
+             patch.object(jobs_constants, 'JOBS_CONTROLLER_LOGS_DIR',
+                          str(tmp_path / 'logs')), \
+             patch.object(controller_module.metrics_lib, 'METRICS_ENABLED',
+                          False), \
+             patch.object(managed_job_state, 'get_waiting_job_async',
+                          new=fake_claim), \
+             patch.object(manager, 'run_job_loop', new=fake_run_job_loop):
+            monitor = asyncio.create_task(manager.monitor_loop())
+            try:
+                while 1 not in job_ends:
+                    await _yield_to_event_loop()
+                # Let the loop reach the cap and start waiting.
+                for _ in range(5):
+                    await _yield_to_event_loop()
+                assert claimed_ids == [1]
+                job_ends[1].set_result(None)
+                # Far below the 60 s timeout: only the wake can claim this
+                # fast.
+                await asyncio.wait_for(second_claim.wait(), timeout=5)
+                assert claimed_ids == [1, 2]
+            finally:
+                monitor.cancel()
+                for task in (set(controller_module._background_tasks) -
+                             tasks_before):
+                    task.cancel()
 
     @pytest.mark.asyncio
     async def test_finished_job_is_not_counted_while_cleaning_up(self):
