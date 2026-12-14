@@ -20,9 +20,11 @@ import time
 import typing
 from typing import (Any, Callable, Dict, Iterable, Iterator, List, Optional,
                     Sequence, Set, Tuple, Union)
+import uuid
 
 import colorama
 import psutil
+from sqlalchemy import exc as sqlalchemy_exc
 
 from sky import backends
 from sky import catalog
@@ -4816,6 +4818,19 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             logger.info(f'Dryrun complete. Would have run:\n{task}')
             return None
 
+        slurm_log_fence = None
+        if (self._is_launched_by_jobs_controller and
+                isinstance(handle.launched_resources.cloud, clouds.Slurm)):
+            cluster_info = handle.cached_cluster_info
+            head = (cluster_info.get_head_instance()
+                    if cluster_info is not None else None)
+            allocation_id = head.tags.get('job_id') if head else None
+            if allocation_id:
+                # Do not submit unless the previous locator is fenced off.
+                slurm_log_fence = (allocation_id, str(uuid.uuid4()))
+                global_user_state.set_slurm_managed_job_log(
+                    handle.cluster_name, *slurm_log_fence)
+
         job_id, log_dir = self._add_job(handle, task_copy.name, resources_str,
                                         task.metadata_json)
 
@@ -4833,6 +4848,14 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
         else:
             # Case: task_lib.Task(run, num_nodes=1)
             self._execute_task_one_node(handle, task_copy, job_id, log_dir)
+
+        if slurm_log_fence is not None:
+            try:
+                global_user_state.set_slurm_managed_job_log(handle.cluster_name,
+                                                            *slurm_log_fence,
+                                                            log_dir=log_dir)
+            except (ValueError, sqlalchemy_exc.SQLAlchemyError) as e:
+                logger.warning('Could not record the Slurm run log: %s', e)
 
         # After the job is submitted: recording is best-effort and nothing
         # reads the spec before now, so it must not delay the job's start.
