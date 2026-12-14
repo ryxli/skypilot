@@ -341,7 +341,7 @@ def run_with_log(
                     replace_crlf=with_ray,
                     streaming_prefix=formatted_streaming_prefix,
                 )
-                task_process = proc if forward_sigterm and ctx is None else None
+                task_process = proc if ctx is None else None
                 stdout_stream_handler = functools.partial(
                     _handle_io_stream,
                     args=args,

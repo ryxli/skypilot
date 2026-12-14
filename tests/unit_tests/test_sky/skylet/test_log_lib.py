@@ -1,6 +1,7 @@
 """Unit tests for skylet log_lib."""
 
 from io import StringIO
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -164,6 +165,22 @@ class TestRunWithLogTimeout(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(returncode, 0)
+
+
+def test_failed_command_returns_while_a_left_behind_process_holds_its_output(
+        tmp_path):
+    # Like a DataLoader worker that outlives its torchrun rank on a K8s node.
+    release = tmp_path / 'release'
+    command = (
+        f'(while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.1; done) &\n'
+        'echo last line; exit 3')
+    try:
+        returncode = log_lib.run_bash_command_with_log(
+            command, str(tmp_path / 'run.log'))
+        assert returncode == 3
+        assert 'last line' in (tmp_path / 'run.log').read_text()
+    finally:
+        release.touch()
 
 
 if __name__ == '__main__':
