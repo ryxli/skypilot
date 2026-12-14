@@ -1337,6 +1337,17 @@ OR
     conda activate myenv
     python my_script.py --data-dir /remote/data --output-dir /remote/output
 
+A node's ``run`` ends when its main process exits. Processes it started in the
+background do not keep it running, even if they still write to its output. To
+finish background work first, ``wait`` for it:
+
+.. code-block:: yaml
+
+  run: |
+    python train.py
+    python upload_checkpoint.py &
+    wait
+
 
 .. _yaml-spec-config:
 .. _task-yaml-experimental:

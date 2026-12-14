@@ -96,6 +96,53 @@ def get_or_fail(futures, pg) -> List[int]:
 
 futures = []
 
+class _ExitBoundedPipe(io.RawIOBase):
+    """Reads a command's output pipe until shortly after the command exits.
+
+    EOF never comes while a descendant that outlived the command still holds the
+    pipe, such as a DataLoader worker orphaned by a killed torchrun rank. Job
+    driver code inlines this class, so it uses only modules that code imports.
+    """
+    # How long output is still read after the command exits, so its last lines
+    # reach the log.
+    DRAIN_AFTER_EXIT_SECONDS = 1.0
+    # How often a quiet pipe is checked for the command's exit.
+    EXIT_CHECK_INTERVAL_SECONDS = 0.5
+
+    def __init__(self, fd: int, proc: subprocess.Popen) -> None:
+        super().__init__()
+        self._fd = fd  # Popen owns and closes this descriptor.
+        self._proc = proc
+        self._selector = selectors.PollSelector()
+        self._selector.register(fd, selectors.EVENT_READ)
+        self._drain_until: Optional[float] = None
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: memoryview) -> int:
+        while True:
+            if hasattr(os, 'waitid'):
+                # Leave the launcher waitable until logs finish. Reaping it
+                # early wakes the subprocess cleanup daemon.
+                status = os.waitid(os.P_PID, self._proc.pid,
+                                   os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                exited = status is not None
+            else:
+                # Older macOS Pythons lack waitid; cluster nodes run Linux.
+                exited = self._proc.poll() is not None
+            if exited:
+                # Keep the command's last output without waiting for an
+                # orphan's EOF. Check even on a busy pipe, not just when a read
+                # stalls.
+                now = time.monotonic()
+                if self._drain_until is None:
+                    self._drain_until = now + self.DRAIN_AFTER_EXIT_SECONDS
+                elif now >= self._drain_until:
+                    return 0
+            if self._selector.select(timeout=self.EXIT_CHECK_INTERVAL_SECONDS):
+                return os.readv(self._fd, [buffer])
+
 class _ProcessingArgs:
     """Arguments for processing logs."""
 
@@ -126,8 +173,14 @@ def _get_context():
     else:
         return None
 
-def _handle_io_stream(io_stream, out_stream, args: _ProcessingArgs):
-    """Process the stream of a process."""
+def _handle_io_stream(io_stream,
+                      out_stream,
+                      args: _ProcessingArgs,
+                      proc: Optional[subprocess.Popen] = None):
+    """Process the stream of a process, stopping soon after `proc` exits."""
+    if proc is not None:
+        exit_bounded_pipe = _ExitBoundedPipe(io_stream.fileno(), proc)
+        io_stream = io.BufferedReader(exit_bounded_pipe)
     out_io = io.TextIOWrapper(io_stream,
                               encoding='utf-8',
                               newline='',
@@ -221,6 +274,10 @@ def run_with_log(
     **kwargs,
 ) -> Union[int, Tuple[int, str, str], Tuple[int, int]]:
     """Runs a command and logs its output to a file.
+
+    Outside a coroutine, output is read until shortly after the command exits,
+    not until EOF: a background process the command leaves holding its stdout
+    does not keep it running.
 
     Args:
         cmd: The command to run.
@@ -334,9 +391,11 @@ def run_with_log(
                     replace_crlf=with_ray,
                     streaming_prefix=formatted_streaming_prefix,
                 )
+                stop_after_exit_of = proc if ctx is None else None
                 stdout_stream_handler = functools.partial(
                     _handle_io_stream,
                     args=args,
+                    proc=stop_after_exit_of,
                 )
                 if proc.stderr is not None:
                     err_args = copy.copy(args)
@@ -344,6 +403,7 @@ def run_with_log(
                     stderr_stream_handler = functools.partial(
                         _handle_io_stream,
                         args=err_args,
+                        proc=stop_after_exit_of,
                     )
             # Use a timer to enforce timeout during stream processing.
             # Without this, process_subprocess_stream blocks until the process
