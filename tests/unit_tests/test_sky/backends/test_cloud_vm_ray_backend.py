@@ -8,9 +8,12 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+import sqlalchemy
+from sqlalchemy import exc as sqlalchemy_exc
 
 from sky import clouds
 from sky import exceptions
+from sky import global_user_state
 from sky import optimizer
 from sky import resources
 from sky import task
@@ -25,6 +28,140 @@ from sky.utils import common
 from sky.utils import locks
 from sky.utils import resources_utils
 from sky.utils import status_lib
+
+
+@pytest.fixture
+def managed_slurm_submission(monkeypatch, tmp_path):
+    engine = sqlalchemy.create_engine(f'sqlite:///{tmp_path / "clusters.db"}')
+    global_user_state.cluster_table.create(engine)
+    with engine.begin() as connection:
+        connection.execute(
+            global_user_state.cluster_table.insert().values(name='train-27'))
+    monkeypatch.setattr(global_user_state._db_manager, 'get_engine',
+                        lambda: engine)
+    backend = cloud_vm_ray_backend.CloudVmRayBackend()
+    test_resources = resources.Resources(cloud=clouds.Slurm())
+    handle = CloudVmRayResourceHandle(cluster_name='train-27',
+                                      cluster_name_on_cloud='train-27',
+                                      cluster_yaml=None,
+                                      launched_nodes=1,
+                                      launched_resources=test_resources,
+                                      cluster_info=MagicMock())
+    handle.cached_cluster_info.get_head_instance.return_value.tags = {
+        'job_id': '12345'
+    }
+    test_task = task.Task(run='true', resources=test_resources)
+    backend.register_info(is_launched_by_jobs_controller=True)
+    monkeypatch.setattr(backend, '_execute_task_one_node', MagicMock())
+    monkeypatch.setattr(backend, '_record_job_spec', MagicMock())
+    monkeypatch.setattr(backend, 'check_resources_fit_cluster',
+                        lambda *_, **__: test_resources)
+    yield backend, handle, test_task
+    engine.dispose()
+
+
+def test_managed_slurm_submit_records_the_exact_log_dir(
+        monkeypatch, managed_slurm_submission):
+    backend, handle, test_task = managed_slurm_submission
+    global_user_state.set_cluster_info('train-27', {'other': 'unchanged'})
+    submit = MagicMock(side_effect=[(
+        27, '~/sky_logs/27-exact-run'), (28, '~/sky_logs/28-interactive')])
+    monkeypatch.setattr(backend, '_add_job', submit)
+    assert backend.execute(handle, test_task) == 27
+    backend.register_info()
+    assert backend.execute(handle, test_task) == 28
+
+    assert global_user_state.get_cluster_info('train-27') == {
+        'other': 'unchanged',
+        'slurm_managed_job_log': {
+            'allocation_id': '12345',
+            'log_dir': '~/sky_logs/27-exact-run',
+        },
+    }
+
+
+@pytest.mark.parametrize('failed_write', ['invalidate', 'publish'])
+def test_managed_slurm_resubmit_fences_the_previous_log(
+        monkeypatch, managed_slurm_submission, failed_write):
+    backend, handle, test_task = managed_slurm_submission
+    locator_key = 'slurm_managed_job_log'
+    previous_log = {'allocation_id': '12345', 'log_dir': '~/sky_logs/27-old'}
+    global_user_state.set_cluster_info('train-27', {
+        locator_key: previous_log,
+        'other': 'unchanged'
+    })
+    write_locator = global_user_state.set_slurm_managed_job_log
+
+    def fail_write(*args, log_dir=None):
+        write = 'publish' if log_dir is not None else 'invalidate'
+        if write == failed_write:
+            raise sqlalchemy_exc.SQLAlchemyError('metadata write failed')
+        write_locator(*args, log_dir=log_dir)
+
+    def add_job(*_):
+        metadata = global_user_state.get_cluster_info('train-27')
+        assert 'log_dir' not in metadata[locator_key]
+        return 28, '~/sky_logs/28-new'
+
+    submit = MagicMock(side_effect=add_job)
+    monkeypatch.setattr(backend, '_add_job', submit)
+    monkeypatch.setattr(global_user_state, 'set_slurm_managed_job_log',
+                        fail_write)
+
+    if failed_write == 'invalidate':
+        with pytest.raises(sqlalchemy_exc.SQLAlchemyError,
+                           match='metadata write failed'):
+            backend.execute(handle, test_task)
+        submit.assert_not_called()
+        assert (global_user_state.get_cluster_info('train-27')[locator_key] ==
+                previous_log)
+    else:
+        assert backend.execute(handle, test_task) == 28
+        metadata = global_user_state.get_cluster_info('train-27')
+        assert metadata['other'] == 'unchanged'
+        assert 'log_dir' not in metadata[locator_key]
+
+
+@pytest.mark.parametrize('overlap_at', ['before_read', 'before_update'])
+def test_managed_slurm_rejects_publication_from_an_overlapping_attempt(
+        monkeypatch, managed_slurm_submission, overlap_at):
+    backend, handle, test_task = managed_slurm_submission
+    write_locator = global_user_state.set_slurm_managed_job_log
+    old_log = '~/sky_logs/28-old'
+
+    def fail_new_publication(*args, log_dir=None):
+        if log_dir == '~/sky_logs/29-new':
+            raise sqlalchemy_exc.SQLAlchemyError('metadata write failed')
+        write_locator(*args, log_dir=log_dir)
+
+    def submit_new_job():
+        assert backend.execute(handle, test_task) == 29
+
+    if overlap_at == 'before_read':
+
+        def execute_one_node(_handle, _task, job_id, _log_dir):
+            if job_id == 28:
+                submit_new_job()
+
+        monkeypatch.setattr(backend, '_execute_task_one_node', execute_one_node)
+    else:
+        engine = global_user_state._db_manager.get_engine()
+
+        @sqlalchemy.event.listens_for(engine, 'before_cursor_execute')
+        def submit_before_older_update(_conn, _cursor, statement, parameters,
+                                       _context, _executemany):
+            if statement.startswith('UPDATE') and old_log in parameters[0]:
+                submit_new_job()
+
+    monkeypatch.setattr(
+        backend, '_add_job',
+        MagicMock(side_effect=[(28, old_log), (29, '~/sky_logs/29-new')]))
+    monkeypatch.setattr(global_user_state, 'set_slurm_managed_job_log',
+                        fail_new_publication)
+
+    assert backend.execute(handle, test_task) == 28
+    metadata = global_user_state.get_cluster_info('train-27')
+    assert 'log_dir' not in metadata['slurm_managed_job_log']
 
 
 def test_command_length_local_shell_limit():

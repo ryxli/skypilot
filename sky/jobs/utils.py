@@ -2834,6 +2834,9 @@ def _stream_logs_by_id(job_id: int, follow: bool, tail: Optional[int],
     with status_display:
         prev_msg = msg
         while (managed_job_status := status_to_follow()) is None:
+            if not follow:
+                return (f'Logs for job {job_id} are not ready yet.',
+                        exceptions.JobExitCode.NOT_FINISHED)
             context_utils.raise_if_canceled()
             time.sleep(1)
 
@@ -3083,6 +3086,9 @@ def _stream_logs_by_id(job_id: int, follow: bool, tail: Optional[int],
             # the next round of status check.
             if (handle is None or managed_job_status !=
                     managed_job_state.ManagedJobStatus.RUNNING):
+                if not follow:
+                    return (f'Logs for job {job_id} are not ready yet.',
+                            exceptions.JobExitCode.NOT_FINISHED)
                 status_str = ''
                 if (managed_job_status is not None and managed_job_status !=
                         managed_job_state.ManagedJobStatus.RUNNING):

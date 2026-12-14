@@ -2012,6 +2012,30 @@ class TestStreamLogsByIdJobFinishedBetweenChecks:
         monkeypatch.setattr(jobs_utils, 'logs', mock_logs)
         return mock_state
 
+    @pytest.mark.parametrize('status', [
+        None, managed_job_state.ManagedJobStatus.STARTING,
+        managed_job_state.ManagedJobStatus.RUNNING
+    ])
+    def test_no_follow_does_not_wait_for_provisioning(self, monkeypatch,
+                                                      status):
+        mock_state = self._patch_job(monkeypatch, status, [None])
+        mock_state.get_status.side_effect = None
+        mock_state.get_status.return_value = status
+        mock_state.get_latest_task_id_status.side_effect = None
+        mock_state.get_latest_task_id_status.return_value = (0, status)
+        sleep = MagicMock(side_effect=AssertionError('Unexpected polling'))
+        monkeypatch.setattr(jobs_utils.time, 'sleep', sleep)
+
+        msg, code = jobs_utils._stream_logs_by_id(5,
+                                                  follow=False,
+                                                  tail=10,
+                                                  tail_offset=None,
+                                                  task=None)
+
+        sleep.assert_not_called()
+        assert msg == 'Logs for job 5 are not ready yet.'
+        assert code == exceptions.JobExitCode.NOT_FINISHED
+
     def test_prints_persisted_logs(self, monkeypatch, tmp_path, capsys):
         log_file = tmp_path / 'run.log'
         log_file.write_text(
