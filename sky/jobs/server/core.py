@@ -11,6 +11,7 @@ import shlex
 import sys
 import tempfile
 import time
+import traceback
 import typing
 from typing import Any, Dict, List, NoReturn, Optional, Set, Tuple, Union
 from urllib import parse as urlparse
@@ -56,6 +57,7 @@ from sky.utils import common
 from sky.utils import common_utils
 from sky.utils import config_utils
 from sky.utils import context as context_lib
+from sky.utils import context_utils
 from sky.utils import controller_utils
 from sky.utils import dag_utils
 from sky.utils import infra_utils
@@ -250,7 +252,7 @@ def _runner_accepts(method: Any, keyword: str) -> bool:
 
 
 class _DefaultManagedJobRunner:
-    """Default implementation — codegen + run_on_head on the controller.
+    """Default controller operations, with an in-process local log snapshot.
 
     Registered at module import. Plugins override by calling
     ``sky.jobs.runner.register()`` with their own implementation.
@@ -434,6 +436,39 @@ class _DefaultManagedJobRunner:
         tail_offset: Optional[int] = None,
         task: Optional[Union[str, int]],
     ) -> int:
+        ctx = context_lib.get()
+        if (ctx is not None and
+                common_utils.is_in_request_context() and isinstance(
+                    handle, cloud_vm_ray_backend.LocalResourcesHandle) and
+                not follow and not controller and tail is not None and
+                tail > 0 and tail_offset in (None, 0)):
+            # The request executor already routes stdout/stderr to its output
+            # stream and supplies the cancellation context.
+            context_utils.raise_if_canceled()
+            try:
+                msg, returncode = managed_job_utils.stream_logs(
+                    job_id=job_id,
+                    job_name=job_name,
+                    follow=follow,
+                    controller=controller,
+                    tail=tail,
+                    tail_offset=tail_offset,
+                    task=task)
+                context_utils.raise_if_canceled()
+                # Match codegen, including its newline for an empty message.
+                print(msg, file=ctx.output_stream(sys.stdout), flush=True)
+            except Exception:  # pylint: disable=broad-except
+                # A disconnected reader can break the pipe mid-write. Honor
+                # cancellation rather than treating it as a job-log failure.
+                context_utils.raise_if_canceled()
+                # The controller subprocess used to report uncaught errors
+                # on stderr and exit with status 1.
+                stderr = ctx.output_stream(sys.stderr)
+                traceback.print_exc(file=stderr)
+                stderr.flush()
+                return 1
+            return returncode
+
         return backend.tail_managed_job_logs(handle,
                                              job_id=job_id,
                                              job_name=job_name,
