@@ -22,6 +22,11 @@ SKY_LOG_TAILING_GAP_SECONDS: float = ...
 LOG_FILE_START_STREAMING_AT: str = ...
 
 
+def _should_stream_the_whole_tail_lines(head_lines_of_log_file: List[str],
+                                       tail_lines: Iterable[str],
+                                       start_stream_at: str) -> bool:
+    ...
+
 class _ExitBoundedPipe(io.RawIOBase):
     DRAIN_AFTER_EXIT_SECONDS: float
     EXIT_CHECK_INTERVAL_SECONDS: float

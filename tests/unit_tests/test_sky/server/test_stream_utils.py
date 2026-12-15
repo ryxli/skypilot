@@ -926,3 +926,119 @@ async def test_a_complete_stream_round_trips():
     body = await _collect_gzip(stream_utils.gzip_stream(_two_lines()))
 
     assert gzip.decompress(body).decode() == 'one\ntwo\n'
+
+
+@pytest.mark.asyncio
+async def test_output_written_as_the_request_finishes_is_not_lost(
+        monkeypatch, tmp_path):
+    """Output that lands between the last empty read and the status check is
+    still streamed: the tail reads once more after it sees the request done."""
+    log_path = tmp_path / 'request.log'
+    log_path.write_text('first\n')
+
+    async def get_request_status_async(request_id, include_msg=False):
+        del request_id, include_msg
+        with open(log_path, 'a', encoding='utf-8') as f:
+            f.write('last\n')
+        return requests_lib.StatusWithMsg(requests_lib.RequestStatus.SUCCEEDED,
+                                          None)
+
+    monkeypatch.setattr(requests_lib, 'get_request_status_async',
+                        get_request_status_async)
+
+    assert ''.join(await _collect(log_path)).startswith('first\nlast\n')
+
+
+def _write_lines(output, count):
+    for i in range(count):
+        output.writer.write(f'line {i}\n')
+    output.close_writer()
+
+
+@pytest.mark.asyncio
+async def test_a_pipe_streams_everything_past_its_capacity(monkeypatch):
+    """The writer blocks on a full pipe and resumes as the stream drains it;
+    the stream ends at EOF with every line, while the request still reads as
+    running."""
+    _status_sequence(monkeypatch, [(requests_lib.RequestStatus.RUNNING, None)])
+    output = stream_utils.RequestOutputPipe()
+    count = 50_000  # About 500 KB, several times a pipe's buffer.
+    writer = asyncio.get_running_loop().run_in_executor(None, _write_lines,
+                                                        output, count)
+
+    chunks = [
+        chunk async for chunk in stream_utils._tail_log_file(
+            output, request_id='rid', follow=True, polling_interval=0)
+    ]
+    await writer
+
+    lines = [
+        line for line in ''.join(chunks).splitlines()
+        if line.startswith('line ')
+    ]
+    assert lines == [f'line {i}' for i in range(count)]
+
+
+@pytest.mark.asyncio
+async def test_abort_unblocks_a_writer_on_a_full_pipe():
+    """Nothing reads, so the write blocks; aborting the pipe must end it with
+    BrokenPipeError instead of holding the request's thread."""
+    output = stream_utils.RequestOutputPipe()
+    started = threading.Event()
+
+    def write_until_broken():
+        started.set()
+        try:
+            while True:
+                output.writer.write('x' * 4096)
+                output.writer.flush()
+        except BrokenPipeError:
+            return 'broken'
+
+    loop = asyncio.get_running_loop()
+    writer = loop.run_in_executor(None, write_until_broken)
+    await loop.run_in_executor(None, started.wait)
+    await asyncio.sleep(0.1)
+    output.abort()
+
+    assert await asyncio.wait_for(writer, timeout=5) == 'broken'
+    output.close_writer()
+    assert output.at_eof
+
+
+def _supervise_quickly(monkeypatch):
+    monkeypatch.setattr(stream_utils, '_TAIL_SUPERVISION_INTERVAL', 0.01)
+    monkeypatch.setattr(stream_utils, '_STALLED_CLIENT_TIMEOUT', 0.05)
+    killed = []
+
+    async def kill_request_async(request_id):
+        killed.append(request_id)
+        return True
+
+    monkeypatch.setattr(requests_lib, 'kill_request_async', kill_request_async)
+    return killed
+
+
+async def _until(condition):
+    for _ in range(200):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_client_kills_its_tail(monkeypatch):
+    """A client that stops taking chunks, heartbeats included, counts as
+    disconnected: its request is killed."""
+    killed = _supervise_quickly(monkeypatch)
+
+    async def endless():
+        while True:
+            yield 'line\n'
+
+    stream = stream_utils._supervise_tail(endless(), 'rid', None)
+    assert await stream.__anext__() == 'line\n'
+    await _until(lambda: killed)
+    await stream.aclose()
+
+    assert killed == ['rid']
