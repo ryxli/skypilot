@@ -2081,35 +2081,6 @@ def set_cluster_info(cluster_name: str, metadata: Dict[str, Any]) -> None:
 
 
 @metrics_lib.time_me
-def set_slurm_managed_job_log(cluster_name: str,
-                              allocation_id: str,
-                              attempt_id: str,
-                              log_dir: Optional[str] = None) -> None:
-    """Fence a Slurm submission, or publish its log if it owns the fence."""
-    engine = _db_manager.get_engine()
-    with orm.Session(engine) as session:
-        query = session.query(cluster_table).filter_by(name=cluster_name)
-        row = query.with_entities(cluster_table.c.metadata).first()
-        if row is None:
-            raise ValueError(f'Cluster {cluster_name} not found.')
-        metadata = json.loads(row.metadata) if row.metadata is not None else {}
-        locator = {'allocation_id': allocation_id, 'attempt_id': attempt_id}
-        if log_dir is not None:
-            if metadata.get('slurm_managed_job_log') != locator:
-                return
-            locator = {'allocation_id': allocation_id, 'log_dir': log_dir}
-        metadata['slurm_managed_job_log'] = locator
-        # A concurrent submit can replace the fence between the read and write.
-        count = query.filter(cluster_table.c.metadata == row.metadata).update(
-            {cluster_table.c.metadata: json.dumps(metadata)})
-        if count == 0 and log_dir is None:
-            raise RuntimeError(
-                f'Could not fence the Slurm run log for {cluster_name!r}: '
-                'cluster metadata changed concurrently.')
-        session.commit()
-
-
-@metrics_lib.time_me
 def get_cluster_storage_mounts_metadata(
         cluster_name: str) -> Optional[Dict[str, Any]]:
     engine = _db_manager.get_engine()
