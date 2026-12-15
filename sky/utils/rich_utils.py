@@ -48,7 +48,9 @@ def _set_server_status(status: Optional[GeneralStatus]):
     _server_status.set(status)
 
 
-_status_nesting_level = 0
+# A server status and its nesting depth belong to the same request context.
+_status_nesting_level = contextvars.ContextVar('status_nesting_level',
+                                               default=0)
 
 _logging_lock = threading.RLock()
 
@@ -172,9 +174,8 @@ class _RevertibleStatus:
         self.message = message
 
     def __enter__(self):
-        global _status_nesting_level
         self.get_status_fn().update(self.message)
-        _status_nesting_level += 1
+        _status_nesting_level.set(_status_nesting_level.get() + 1)
         self.get_status_fn().__enter__()
         return self.get_status_fn()
 
@@ -191,10 +192,9 @@ class _RevertibleStatus:
         #    since only one LiveStatus can be started at the same time.
         # Please refer to #4995 for more information.
         with _logging_lock:
-            global _status_nesting_level
-            _status_nesting_level -= 1
-            if _status_nesting_level <= 0:
-                _status_nesting_level = 0
+            level = max(0, _status_nesting_level.get() - 1)
+            _status_nesting_level.set(level)
+            if level == 0:
                 if self.get_status_fn() is not None:
                     self.get_status_fn().__exit__(exc_type, exc_val, exc_tb)
                     self.set_status_fn(None)

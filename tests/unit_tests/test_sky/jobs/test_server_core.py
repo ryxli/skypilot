@@ -1,6 +1,10 @@
 """Tests for sky.jobs.server.core."""
+import asyncio
 import contextlib
+import io
 import os
+import sys
+import threading
 import traceback
 from unittest import mock
 
@@ -15,12 +19,18 @@ from sky import dag as dag_lib
 from sky import exceptions
 from sky import skypilot_config
 from sky import task as task_lib
+from sky.backends import cloud_vm_ray_backend
 from sky.data import storage as storage_lib
 from sky.jobs import state as managed_job_state
 from sky.jobs.server import core as jobs_core
+from sky.server import stream_utils
 from sky.skylet import constants as skylet_constants
+from sky.skylet import log_lib
+from sky.utils import common_utils
+from sky.utils import context
 from sky.utils import controller_utils
 from sky.utils import dag_utils
+from sky.utils import rich_utils
 
 
 def _forwarded_tail(tail):
@@ -63,6 +73,183 @@ def test_tail_logs_normalizes_non_positive_tail(given, expected):
     tail > 0). Otherwise the dashboard download (tail=0) raises
     AssertionError and produces an empty log."""
     assert _forwarded_tail(given) == expected
+
+
+@pytest.fixture
+def snapshot_args():
+    return dict(
+        handle=mock.Mock(spec=cloud_vm_ray_backend.LocalResourcesHandle),
+        backend=mock.Mock(spec=backends.CloudVmRayBackend),
+        job_id=7,
+        job_name=None,
+        follow=False,
+        controller=False,
+        tail=2,
+        tail_offset=None,
+        task=None)
+
+
+@pytest.mark.parametrize('override', [
+    {
+        'handle': mock.Mock(spec=backends.CloudVmRayResourceHandle)
+    },
+    {
+        'follow': True
+    },
+    {
+        'controller': True
+    },
+    {
+        'tail': None
+    },
+    {
+        'tail': 0
+    },
+    {
+        'tail_offset': 1
+    },
+    {},
+])
+def test_snapshot_delegates_outside_local_bounded_requests(
+        snapshot_args, override):
+    snapshot_args.update(override)
+    backend = snapshot_args.pop('backend')
+    backend.tail_managed_job_logs.return_value = 17
+
+    @context.contextual
+    def run():
+        if override:
+            common_utils.set_request_context(None, None, False, None, 'logs')
+        with mock.patch.object(jobs_core.managed_job_utils,
+                               'stream_logs') as direct:
+            assert jobs_core._DefaultManagedJobRunner().tail_managed_job_logs(
+                backend=backend, **snapshot_args) == 17
+        direct.assert_not_called()
+
+    run()
+    handle = snapshot_args.pop('handle')
+    backend.tail_managed_job_logs.assert_called_once_with(
+        handle, **snapshot_args)
+
+
+@pytest.mark.parametrize('failed', [False, True])
+@context.contextual
+def test_snapshot_preserves_message_and_exit_code(snapshot_args, failed,
+                                                  monkeypatch):
+    common_utils.set_request_context(None, None, False, None, 'logs')
+    output = io.StringIO()
+    context.get().redirect_log(output)
+    code = exceptions.JobExitCode.NOT_FINISHED
+    direct = mock.Mock(
+        return_value=('Logs are not ready.', code),
+        side_effect=RuntimeError('read failed') if failed else None)
+    monkeypatch.setattr(jobs_core.managed_job_utils, 'stream_logs', direct)
+    snapshot_args['task'] = 'task-name'
+    result = jobs_core._DefaultManagedJobRunner().tail_managed_job_logs(
+        **snapshot_args)
+    direct.assert_called_once_with(job_id=7,
+                                   job_name=None,
+                                   follow=False,
+                                   controller=False,
+                                   tail=2,
+                                   tail_offset=None,
+                                   task='task-name')
+    snapshot_args['backend'].tail_managed_job_logs.assert_not_called()
+    if failed:
+        assert result == 1
+        assert output.getvalue().endswith('RuntimeError: read failed\n')
+    else:
+        assert result == code
+        assert output.getvalue() == 'Logs are not ready.\n'
+
+
+@pytest.mark.parametrize('cancel_during_read', [False, True])
+@context.contextual
+def test_snapshot_honors_request_cancellation(snapshot_args, cancel_during_read,
+                                              monkeypatch):
+    common_utils.set_request_context(None, None, False, None, 'logs')
+    ctx = context.get()
+
+    def cancel(**kwargs):
+        del kwargs
+        ctx.cancel()
+        raise BrokenPipeError()
+
+    direct = mock.Mock(side_effect=cancel)
+    monkeypatch.setattr(jobs_core.managed_job_utils, 'stream_logs', direct)
+    if not cancel_during_read:
+        ctx.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        jobs_core._DefaultManagedJobRunner().tail_managed_job_logs(
+            **snapshot_args)
+    assert direct.call_count == int(cancel_during_read)
+    snapshot_args['backend'].tail_managed_job_logs.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_local_snapshots_keep_overlapping_request_pipes_separate(
+        snapshot_args, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sys, 'stdout', context.Stdout())
+    monkeypatch.setattr(sys, 'stderr', context.Stderr())
+    monkeypatch.setattr(managed_job_state, 'get_num_tasks', lambda _: 1)
+    utils = jobs_core.managed_job_utils
+    monkeypatch.setattr(utils.managed_job_runtime, 'tail_managed_job_logs',
+                        lambda **_: None)
+    monkeypatch.setattr(utils.logs, 'get_log_reader', lambda: None)
+    succeeded = managed_job_state.ManagedJobStatus.SUCCEEDED
+    paths = {}
+    both_started = threading.Barrier(2, timeout=5)
+
+    def get_status(job_id):
+        both_started.wait()
+        print(f'diagnostic {job_id}', file=sys.stderr)
+        return succeeded
+
+    monkeypatch.setattr(managed_job_state, 'get_status', get_status)
+    monkeypatch.setattr(
+        managed_job_state, 'get_all_task_ids_names_statuses_logs',
+        lambda job_id: [(0, 'task', succeeded, str(paths[job_id]), None)])
+
+    @context.contextual
+    def run(job_id, output):
+        common_utils.set_request_context(None, None, False, None, str(job_id))
+        context.get().redirect_log(output.writer)
+        try:
+            return jobs_core._DefaultManagedJobRunner().tail_managed_job_logs(
+                **{
+                    **snapshot_args, 'job_id': job_id
+                })
+        finally:
+            output.close_writer()
+
+    job_ids = (7, 8)
+    for job_id in job_ids:
+        path = tmp_path / f'{job_id}.log'
+        path.write_text(
+            f'{log_lib.LOG_FILE_START_STREAMING_AT}\n'
+            f'{job_id}: skipped\n{job_id}: one\n'
+            f'{job_id}: two\n{job_id}: newest\n',
+            encoding='utf-8')
+        paths[job_id] = path
+    pipes = [stream_utils.RequestOutputPipe() for _ in job_ids]
+    try:
+        assert await asyncio.gather(*(asyncio.to_thread(run, job_id, pipe)
+                                      for job_id, pipe in zip(job_ids, pipes))
+                                   ) == [0, 0]
+        for job_id, pipe in zip(job_ids, pipes):
+            output = (await pipe.read(4096)).decode('utf-8')
+            lines = f'diagnostic {job_id}\n{job_id}: two\n{job_id}: newest\n'
+            assert lines in output
+            other_job_id, = set(job_ids) - {job_id}
+            assert f'diagnostic {other_job_id}' not in output
+            assert 'skipped' not in output and f'{job_id}: one\n' not in output
+            assert output.endswith(
+                rich_utils.EncodedStatusMessage('').exit() + '\n')
+    finally:
+        for pipe in pipes:
+            pipe.abort()
+    snapshot_args['backend'].tail_managed_job_logs.assert_not_called()
+    assert capsys.readouterr() == ('', '')
 
 
 class TestCheckJobGroupAttachment:
