@@ -63,7 +63,12 @@ def _pod_group_body(name: str, provider_config: Dict[str, Any],
     # Taken from the resolved config, not the pod, which pod_config can change.
     spec: Dict[str, Any] = {
         'minMember': count,
-        'queue': provider_config['kai_queue']
+        'queue': provider_config['kai_queue'],
+        # KAI otherwise rewrites the PodScheduled condition of every pending
+        # pod on each scheduling cycle, and its message flips between actions,
+        # so each pod (~70 KB) is written to etcd every few seconds while it
+        # waits. The launch reads KAI's verdict from this PodGroup's status.
+        'markUnschedulable': False,
     }
     if 'kai_priority_class' in provider_config:
         spec['priorityClassName'] = provider_config['kai_priority_class']

@@ -256,6 +256,7 @@ def test_ensure_pod_group_creates_gang_from_config(cluster):
     assert pod_group['spec'] == {
         'minMember': 4,
         'queue': 'q',
+        'markUnschedulable': False,
         'priorityClassName': 'batch',
         'preemptibility': 'preemptible',
     }
@@ -325,7 +326,11 @@ def test_ensure_pod_group_omits_unset_priority(cluster):
     kai.ensure_pod_group(CONTEXT, NAMESPACE, CLUSTER, {'kai_queue': 'q'},
                          _node_config(), 1)
 
-    assert cluster.pod_groups[CLUSTER]['spec'] == {'minMember': 1, 'queue': 'q'}
+    assert cluster.pod_groups[CLUSTER]['spec'] == {
+        'minMember': 1,
+        'queue': 'q',
+        'markUnschedulable': False
+    }
 
 
 def _running_gang(**spec):
