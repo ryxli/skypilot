@@ -707,6 +707,7 @@ def _resume(cluster, states, cancel_after=None, on_poll=None):
             cluster.pod_groups[CLUSTER] = state
 
     cluster.pod_groups[CLUSTER] = states[0]
+    cluster.live_pods = {CLUSTER: object()}
     condition = _condition()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(kai.asyncio, 'sleep', sleep)
@@ -715,6 +716,27 @@ def _resume(cluster, states, cancel_after=None, on_poll=None):
                                  fallback_wait_seconds=1,
                                  update_status_msg=update_status_msg))
     return resumed, reported
+
+
+def test_condition_resumes_after_losing_members(cluster):
+    resumed, reported = _resume(cluster, [{
+        'spec': {
+            'queue': 'q'
+        }
+    }],
+                                cancel_after=2,
+                                on_poll=lambda: cluster.live_pods.clear())
+    assert resumed and len(reported) == 1
+
+
+def test_condition_propagates_member_read_error(cluster, monkeypatch):
+
+    def unavailable(*args, **kwargs):
+        raise FakeApiException(503)
+
+    monkeypatch.setattr(kubernetes_utils, 'filter_pods', unavailable)
+    with pytest.raises(FakeApiException):
+        _resume(cluster, [_queued(WAIT_FOR_NODES)], cancel_after=2)
 
 
 def test_condition_resumes_when_scheduled(cluster):

@@ -386,7 +386,7 @@ def _queued_pod_group(context: Optional[str], namespace: str,
 
 @dataclasses.dataclass
 class PodGroupScheduledCondition:
-    """Resumes a parked launch once KAI schedules its PodGroup or rules it out.
+    """Resume when KAI decides the gang or it has lost all its live pods.
 
     Implements the continue-condition contract the request scheduler consumes
     for ``exceptions.ExecutionPausedError``, duck-typed like
@@ -420,6 +420,15 @@ class PodGroupScheduledCondition:
             reasons = _queued_reasons(pod_group)
             if await loop.run_in_executor(None, _never_fits, self.context,
                                           pod_group, reasons):
+                return True
+            # KAI cannot place an empty group. Re-enter provisioning so
+            # ensure_pod_group can reconcile it under the cluster lock.
+            if not await loop.run_in_executor(
+                    None, kubernetes_utils.filter_pods, self.namespace,
+                    self.context, {
+                        k8s_constants.TAG_RAY_CLUSTER_NAME:
+                            self.cluster_name_on_cloud
+                    }, ['Pending', 'Running']):
                 return True
             reason = _format_reasons(reasons)
             if update_status_msg is not None and reason != reported_reason:
