@@ -1291,6 +1291,25 @@ def _resumed_cluster_task(monkeypatch, task_status, resumed_at):
     return jc, task, executor, state
 
 
+@pytest.mark.asyncio
+async def test_parked_task_does_not_replay_submission_callbacks(monkeypatch):
+    jc, task, executor, state = _resumed_cluster_task(
+        monkeypatch, managed_job_state.ManagedJobStatus.PENDING, None)
+    waiter = AsyncMock()
+    monkeypatch.setattr(controller_module.managed_job_runtime,
+                        'parked_launch_waiter', lambda: waiter)
+    monkeypatch.setattr(
+        managed_job_state, 'get_task_launch_state_async',
+        AsyncMock(return_value=(managed_job_state.ManagedJobStatus.PENDING,
+                                True)))
+    jc._job_costs = None
+    executor.launch.return_value = 123.0
+    assert await jc._run_one_task(0, task)
+    state['set_starting_async'].assert_not_awaited()
+    assert executor.parked_launch_waiter is waiter
+    state['set_started_async'].assert_awaited_once()
+
+
 class TestResumeContinuesLaunch:
     """A task resumed while STARTING or RECOVERING first tries to continue
     its launch, beside where a fresh task is launched; only if that does not

@@ -212,7 +212,6 @@ _SUBMIT_CHECKS_EXHAUSTED = '_checks_exhausted'
 # a colon (`kubernetes:ApiException`), so recover it by splitting once, not by
 # taking the last field.
 _CODE_LAUNCH_RETRY_PREFIX = 'launch_retry:'
-_CODE_LAUNCH_PARKED = 'launch_parked'
 
 # A leading token shaped like an exception class, in the message of a bare
 # Exception. See _error_kind for why this is parsed and why it is this narrow.
@@ -297,6 +296,8 @@ class StrategyExecutor:
     """Handle the launching, recovery and termination of managed job clusters"""
 
     RETRY_INIT_GAP_SECONDS = 60
+    parked_launch_waiter: Optional[
+        managed_job_runtime.ParkedLaunchWaiter] = None
     # How long _launch keeps retrying while every attempt fails only because
     # the infra cannot be reached.
     UNREACHABLE_INFRA_TIMEOUT_SECONDS = 60 * 60
@@ -1205,6 +1206,19 @@ class StrategyExecutor:
                 raise _LaunchRequestParked(request_id,
                                            request_payload.status_msg)
 
+    async def _resume_parked_launch(
+        self,
+        request_id: Optional[str],
+        restore: Optional[managed_job_runtime.ParkedLaunchWaiter],
+    ) -> Optional[str]:
+        """Restore the provider wait only if the API lost its request."""
+        if request_id is not None:
+            request_id = await self._wait_for_parked_request(request_id)
+        if request_id is None and restore is not None:
+            assert self.cluster_name is not None
+            await restore(self.cluster_name)
+        return request_id
+
     async def _wait_for_parked_request(self, request_id: str) -> Optional[str]:
         """Wait until a parked launch request is no longer WAITING.
 
@@ -1389,19 +1403,22 @@ class StrategyExecutor:
             # handler, by which point the exception is long gone, and a value
             # left over from the previous attempt would misreport this one.
             retry_code: Optional[str] = None
-            # Whether this iteration is resuming from a park, i.e. the
-            # top-of-loop block below runs and sets the task back to
-            # PENDING. Reset every iteration; distinct from
-            # reattach_request_id below, which is None when the parked
-            # request has vanished even though the task was still set
-            # PENDING for the wait.
-            resuming_from_park = False
+            # A restored task is already PENDING. Keep that state until
+            # scheduled_launch admits it, even if the API request vanished.
+            restore = self.parked_launch_waiter
+            resuming_from_park = (restore is not None or
+                                  parked_request_id is not None)
             # The stream future of this attempt's launch request; assigned in
             # the inner try below, referenced by the park handler.
             stream_task: Optional['asyncio.Future'] = None
             try:
-                if parked_request_id is not None:
-                    resuming_from_park = True
+                if restore is not None:
+                    self.parked_launch_waiter = None
+                    live = await self._find_live_launch_request()
+                    if live is not None:
+                        parked_request_id = live.request_id
+                        adopted_live_request = True
+                if resuming_from_park:
                     if parked_reason is not None:
                         # The task was STARTING/RECOVERING; set it back to
                         # PENDING (with the park reason) while we wait for
@@ -1410,10 +1427,10 @@ class StrategyExecutor:
                             self.job_id,
                             self.task_id,
                             reason=parked_reason,
-                            code=_CODE_LAUNCH_PARKED)
+                            code=state.LAUNCH_PARKED)
                         parked_reason = None
-                    resumed_request_id = await self._wait_for_parked_request(
-                        parked_request_id)
+                    resumed_request_id = await self._resume_parked_launch(
+                        parked_request_id, restore)
                     if (resumed_request_id is None and
                             parked_stream_task is not None):
                         # The request vanished; its carried stream will fail

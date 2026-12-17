@@ -1098,8 +1098,17 @@ class JobController:
         # earlier task already SUCCEEDED while this task is still PENDING,
         # the aggregate status would be PENDING, which would otherwise make
         # us treat this already-finished task as a fresh start.
-        task_status = await managed_job_state.get_job_status_with_task_id_async(
-            job_id=self._job_id, task_id=task_id)
+        waiter = managed_job_runtime.parked_launch_waiter()
+        if (waiter is not None and self._pool is None and
+                self._job_id not in self.starting):
+            task_status, parked = await (
+                managed_job_state.get_task_launch_state_async(
+                    self._job_id, task_id))
+        else:
+            task_status = await (
+                managed_job_state.get_job_status_with_task_id_async(
+                    job_id=self._job_id, task_id=task_id))
+            parked = False
         action = _task_run_action(task_status)
         if action == _TaskRunAction.SKIP:
             assert task_status is not None
@@ -1162,7 +1171,9 @@ class JobController:
             self.starting_lock,
             self.starting_signal,
             file_mounts_blob_id=file_mounts_blob_id)
-        if not is_resume:
+        if parked:
+            self._strategy_executor.parked_launch_waiter = waiter
+        elif not is_resume:
             submitted_at = time.time()
             if task_id == 0:
                 submitted_at = backend_utils.get_timestamp_from_run_timestamp(
