@@ -110,6 +110,25 @@ def _claim(limit: Optional[int]) -> Optional[int]:
 
 class TestClaim:
 
+    def test_full_worker_only_claims_running_serial_jobs(self, _db):
+        _waiting(_db, 1, 'a')
+        for job_id, status in enumerate(
+            (ManagedJobStatus.STARTING, ManagedJobStatus.RECOVERING,
+             ManagedJobStatus.RUNNING), 2):
+            _add_job(_db,
+                     job_id,
+                     'a',
+                     ManagedJobScheduleState.WAITING,
+                     status,
+                     submitted_at=1.0)
+        claim = asyncio.run(
+            state.get_waiting_job_async(1, 1.0, reattach_only=True))
+        assert claim['job_id'] == 4
+        assert claim['reattaching']
+        assert asyncio.run(
+            state.get_waiting_job_async(1, 1.0, reattach_only=True)) is None
+        assert _claim(None) == 1
+
     def test_skips_a_user_at_the_limit(self, _db):
         # Parked: claimed, launch waiting for resources, task back to PENDING.
         _launching(_db, 1, 'a', ManagedJobStatus.PENDING)

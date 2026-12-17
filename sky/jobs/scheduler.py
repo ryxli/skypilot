@@ -546,6 +546,27 @@ def submit_jobs(job_ids: List[int],
     maybe_start_controllers(from_scheduler=True)
 
 
+class LaunchingJobs(Set[int]):
+    """Job IDs plus one reservation for the controller's in-flight claim."""
+
+    claim_pending: bool = False
+
+
+def has_launch_capacity(starting: Set[int]) -> bool:
+    # Recovery strategies can also be constructed with an ordinary set.
+    reserved = isinstance(starting, LaunchingJobs) and starting.claim_pending
+    return len(starting) + reserved < controller_utils.LAUNCHES_PER_WORKER
+
+
+async def reserve_launch_slot(job_id: int, starting: Set[int],
+                              starting_signal: asyncio.Condition) -> None:
+    """Reuse the initial claim's slot or wait for capacity on relaunch."""
+    async with starting_signal:
+        await starting_signal.wait_for(
+            lambda: job_id in starting or has_launch_capacity(starting))
+        starting.add(job_id)
+
+
 @contextlib.asynccontextmanager
 async def scheduled_launch(
     job_id: int,
@@ -595,27 +616,13 @@ async def scheduled_launch(
     assert starting_lock == starting_signal._lock, (  # type: ignore #pylint: disable=protected-access
         'starting_lock and starting_signal must use the same lock')
 
-    while True:
-        async with starting_lock:
-            # start_job already reserved this job's slot for its first launch.
-            if (job_id in starting or
-                    len(starting) < controller_utils.LAUNCHES_PER_WORKER):
-                break
-            logger.info('Too many jobs starting, waiting for a slot')
-            await starting_signal.wait()
+    await reserve_launch_slot(job_id, starting, starting_signal)
 
     logger.info(f'Starting job {job_id}')
 
-    async with starting_lock:
-        starting.add(job_id)
-
-    await state.scheduler_set_launching_async(job_id)
-
     try:
+        await state.scheduler_set_launching_async(job_id)
         yield
-    except Exception as e:
-        raise e
-    else:
         await state.scheduler_set_alive_async(job_id)
     finally:
         async with starting_lock:

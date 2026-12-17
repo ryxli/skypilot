@@ -38,6 +38,7 @@ from sky.backends import backend_utils
 from sky.jobs import constants as jobs_constants
 from sky.jobs import controller as controller_module
 from sky.jobs import job_group_networking
+from sky.jobs import scheduler
 from sky.jobs import state as managed_job_state
 from sky.jobs import utils as managed_job_utils
 from sky.jobs.controller import _task_run_action
@@ -4503,7 +4504,9 @@ class TestRunJobLoopTransientDbErrors:
             AsyncMock(side_effect=[{
                 'job_id': 1,
                 'pool': pool,
-            }, asyncio.CancelledError()]))
+                'reattaching': False,
+            },
+                                   asyncio.CancelledError()]))
         monkeypatch.setattr(
             managed_job_state, 'get_status_async',
             AsyncMock(return_value=managed_job_state.ManagedJobStatus.PENDING))
@@ -4779,7 +4782,11 @@ class TestJobCostUnits:
             # of the previous claim gets to run and register itself.
             await _yield_to_event_loop()
             claimed_ids.append(len(claimed_ids) + 1)
-            return {'job_id': claimed_ids[-1], 'pool': None}
+            return {
+                'job_id': claimed_ids[-1],
+                'pool': None,
+                'reattaching': False
+            }
 
         async def fake_run_job_loop(job_id, log_file, pool):
             del log_file, pool
@@ -4932,7 +4939,11 @@ class TestJobCostUnits:
             claimed_ids.append(len(claimed_ids) + 1)
             if len(claimed_ids) == 2:
                 second_claim.set()
-            return {'job_id': claimed_ids[-1], 'pool': None}
+            return {
+                'job_id': claimed_ids[-1],
+                'pool': None,
+                'reattaching': False
+            }
 
         async def fake_run_job_loop(job_id, log_file, pool):
             del log_file, pool
@@ -5103,6 +5114,59 @@ class TestDrainingControllerClaimsNoJobs:
                 await manager.monitor_loop()
         claim.assert_not_awaited()
         sleep.assert_awaited_once_with(10)
+
+
+@pytest.mark.asyncio
+async def test_recovery_cannot_take_slot_during_claim(monkeypatch):
+    manager = ControllerManager('test-uuid')
+    monkeypatch.setattr(controller_module.controller_utils,
+                        'LAUNCHES_PER_WORKER', 1)
+
+    async def claim(*, reattach_only, **kwargs):
+        # Let recovery contend for the last slot during the database await.
+        await _yield_to_event_loop()
+        return {
+            'job_id': 2 if reattach_only else 1,
+            'reattaching': reattach_only
+        }
+
+    monkeypatch.setattr(managed_job_state, 'get_waiting_job_async', claim)
+    recovery = asyncio.create_task(
+        scheduler.reserve_launch_slot(3, manager.starting,
+                                      manager._starting_signal))
+    try:
+        first = await manager._claim_waiting_job()
+        assert first['job_id'] == 1
+        second = await manager._claim_waiting_job()
+        assert second['job_id'] == 2
+        assert manager.starting == {1}
+        assert not recovery.done()
+    finally:
+        recovery.cancel()
+        await asyncio.gather(recovery, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_claim_releases_unused_launch_slot(monkeypatch):
+    monkeypatch.setattr(controller_module.controller_utils,
+                        'LAUNCHES_PER_WORKER', 1)
+    manager = ControllerManager('test-uuid')
+    claim = AsyncMock(side_effect=[
+        None, {
+            'job_id': 1,
+            'reattaching': True
+        }, asyncio.CancelledError()
+    ])
+    monkeypatch.setattr(managed_job_state, 'get_waiting_job_async', claim)
+    assert await manager._claim_waiting_job() is None
+    await manager._claim_waiting_job()
+    with pytest.raises(asyncio.CancelledError):
+        await manager._claim_waiting_job()
+    await asyncio.wait_for(
+        scheduler.reserve_launch_slot(2, manager.starting,
+                                      manager._starting_signal), 2)
+    assert all(
+        not call.kwargs['reattach_only'] for call in claim.await_args_list)
 
 
 class TestClaimedJobCostUnits:
