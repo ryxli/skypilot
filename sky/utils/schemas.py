@@ -2055,6 +2055,70 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
             },
         ],
     },
+    'allow_task_escalations': {
+        # Admin opt-in (API server's own config only) that permits specific
+        # escalation fields in task-supplied kubernetes.pod_config. All
+        # shapes default to off; every other field stays rejected.
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {
+            # runAsUser: 0, at the pod level or on any container.
+            'run_as_user_zero': {
+                'type': 'boolean',
+            },
+            # privileged: true on any container.
+            'privileged': {
+                'type': 'boolean',
+            },
+            # hostPath volumes whose path falls under one of these absolute
+            # path prefixes. Such a volume must be mounted readOnly; a
+            # writable mount needs writable_host_path_prefixes below.
+            'host_path_prefixes': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                    'pattern': '^/',
+                },
+            },
+            # Prefixes whose hostPath volumes may also be mounted
+            # read-write. A writable prefix is equivalent to root on the
+            # node.
+            'writable_host_path_prefixes': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                    'pattern': '^/',
+                },
+            },
+            # Capabilities a task may add beyond the Pod Security Standards
+            # baseline allow-list.
+            'capabilities': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                },
+            },
+            # Audiences of projected serviceAccountToken volumes a task may
+            # request. A projection with no audience targets the Kubernetes
+            # API and is never permitted.
+            'service_account_token_audiences': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                },
+            },
+        },
+    },
+}
+
+# Seconds between Slurm scheduler queries while waiting for an allocation.
+_SLURM_POLL_INTERVAL_SCHEMA = {
+    'type': 'number',
+    'exclusiveMinimum': 0,
 }
 
 _SLURM_USERNAME_MAP_SCHEMA = {
@@ -2135,7 +2199,10 @@ def get_config_schema():
     # consecutive failures of its job-status check before treating the job as
     # unhealthy and recovering it. Recovery is only triggered once *both*
     # budgets are exhausted; see
-    # sky.jobs.utils.TransientStatusCheckWindow.
+    # sky.jobs.utils.TransientStatusCheckWindow. network_check, a server
+    # setting, turns off the network check the controller runs before each
+    # job-status check; see
+    # sky.utils.controller_utils.jobs_network_check_enabled.
     jobs_status_check_schema = {
         'type': 'object',
         'required': [],
@@ -2148,6 +2215,9 @@ def get_config_schema():
             'min_retries': {
                 'type': 'integer',
                 'minimum': 0,
+            },
+            'network_check': {
+                'type': 'boolean',
             },
         },
     }
@@ -2444,6 +2514,8 @@ def get_config_schema():
                     'type': 'string',
                     'enum': ['named', 'fresh'],
                 },
+                'poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
+                'max_poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
                 'submit_as_user': {
                     'type': 'boolean',
                 },
@@ -2493,6 +2565,8 @@ def get_config_schema():
                             'tmpdir': {
                                 'type': 'string',
                             },
+                            'poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
+                            'max_poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
                             'submit_as_user': {
                                 'type': 'boolean',
                             },
@@ -2636,6 +2710,26 @@ def get_config_schema():
                 },
                 'domain': {
                     'type': 'string',
+                },
+                'spot_pricing': {
+                    'type': 'object',
+                    'additionalProperties': False,
+                    'properties': {
+                        'fallback': {
+                            'type': 'string',
+                            'enum': ['price_taker', 'skip'],
+                        },
+                        'policies': {
+                            'type': 'object',
+                            'additionalProperties': {
+                                'type': 'object',
+                                'additionalProperties': {
+                                    'type': 'string',
+                                    'minLength': 1,
+                                },
+                            },
+                        },
+                    },
                 },
                 'use_personal_pricing': {
                     'type': 'boolean',

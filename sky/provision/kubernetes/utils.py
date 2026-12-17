@@ -16,8 +16,8 @@ import subprocess
 import threading
 import time
 import typing
-from typing import (Any, Callable, Dict, Iterable, List, Literal, Optional, Set,
-                    Tuple, Union)
+from typing import (Any, Callable, Dict, FrozenSet, Iterable, List, Literal,
+                    Optional, Set, Tuple, Union)
 
 from sky import clouds
 from sky import exceptions
@@ -801,7 +801,12 @@ def _retry_on_error(max_retries=DEFAULT_MAX_RETRIES,
                 debug_cmd += f' --context {context}'
 
             if isinstance(last_exception, kubernetes.max_retry_error()):
-                error_msg = f'Timed out{resource_msg} from Kubernetes cluster.'
+                if api_errors.is_timeout(last_exception):
+                    error_msg = (f'Timed out{resource_msg} from Kubernetes '
+                                 'cluster.')
+                else:
+                    error_msg = (f'Failed to communicate with Kubernetes '
+                                 f'cluster{resource_msg}: {last_exception}.')
             elif isinstance(last_exception, kubernetes.api_exception()):
                 error_msg = (f'Kubernetes API error{resource_msg}: '
                              f'{str(last_exception)}')
@@ -1153,6 +1158,10 @@ class GFDLabelFormatter(GPULabelFormatter):
         """Searches against a canonical list of NVIDIA GPUs and pattern
         matches the canonical GPU name against the GFD label.
         """
+        # RTX PRO 6000 is RTXPRO6000 in the GCP catalog, while GFD labels it
+        # e.g. NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition.
+        if 'RTX-PRO-6000' in value.upper():
+            return 'RTXPRO6000'
         for canonical_name in gpu_names.CANONICAL_GPU_NAMES:
             # A100-80GB accelerator is A100-SXM-80GB or A100-PCIE-80GB
             if canonical_name == 'A100-80GB' and re.search(
@@ -1181,8 +1190,12 @@ class GFDLabelFormatter(GPULabelFormatter):
 # _accelerator_name_matches cannot pair, mapped to a shared name. RTX PRO 6000
 # is 'RTXPRO6000' in the GCP catalog, while GKE labels it
 # 'nvidia-rtx-pro-6000', which GKELabelFormatter decodes to 'RTX-PRO-6000'.
+# 'RTXPRO-6000-BLACKWELL-SERVER-EDITION' is the name GFDLabelFormatter gave
+# the GFD label NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition in v0.14.3, which
+# existing tasks and clusters request.
 _ACCELERATOR_NAME_ALIASES = {
     'rtxpro6000': 'rtx-pro-6000',
+    'rtxpro-6000-blackwell-server-edition': 'rtx-pro-6000',
 }
 
 
@@ -1708,7 +1721,7 @@ class GKEAutoscaler(Autoscaler):
                 if 'accelerators' in node_config:
                     accelerator_exists = cls._node_pool_has_gpu_capacity(
                         node_config['accelerators'], requested_acc_type,
-                        requested_acc_count)
+                        math.ceil(requested_acc_count))
 
             if not accelerator_exists:
                 logger.debug(f'{node_pool_name} does not have accelerators '
@@ -3216,6 +3229,46 @@ def _sum_allocated_resources_by_node(
     return allocated_qty_by_node, allocated_cpu_memory_by_node
 
 
+def get_allocated_qty_by_node_and_key(
+    *,
+    context: Optional[str] = None,
+    consistency: reads.Consistency = reads.FRESH,
+) -> Dict[str, Dict[str, int]]:
+    """Gets the quantity of each extended resource that Running and Pending
+    pods request on each node, keyed by node name and then resource key."""
+    if context is None:
+        context = get_current_kube_config_context_name()
+    pods = reads.list_objects(context,
+                              reads.PODS,
+                              consistency=consistency,
+                              convert=V1Pod.from_dict).items
+    return sum_requested_qty_by_node_and_key(pods)
+
+
+def sum_requested_qty_by_node_and_key(
+        pods: Iterable[V1Pod]) -> Dict[str, Dict[str, int]]:
+    """Sums the extended resources pods request on each node.
+
+    See get_allocated_qty_by_node_and_key().
+    """
+    qty_by_node_and_key: Dict[str, Dict[str, int]] = (
+        collections.defaultdict(lambda: collections.defaultdict(int)))
+    for pod in pods:
+        if pod.status.phase not in _ALLOCATING_POD_PHASES:
+            continue
+        if should_exclude_pod_from_gpu_allocation(pod):
+            continue
+        if not pod.spec.node_name:
+            continue
+        for container in pod.spec.containers:
+            for key, value in (container.resources.requests or {}).items():
+                if '/' not in key:
+                    continue
+                qty_by_node_and_key[pod.spec.node_name][key] += int(
+                    parse_cpu_or_gpu_resource(value))
+    return qty_by_node_and_key
+
+
 def get_allocated_gpu_qty_by_node(
     *,
     context: Optional[str] = None,
@@ -3302,11 +3355,198 @@ class AcceleratorNodeFilterResult:
     acc_count: int
 
 
+@dataclasses.dataclass(frozen=True)
+class AcceleratorRequest:
+    """What a pod requests for an accelerator from an AcceleratorSource.
+
+    Attributes:
+        name: The accelerator the request resolved to, e.g.
+            'H100-MIG-2g.20gb' for a request of 'H100:0.25'.
+        resource_key: The extended resource the pod requests.
+        count: The quantity of resource_key the pod requests.
+        label_key: The node label the pod's node affinity requires.
+        label_values: The values of label_key the pod may land on.
+        fraction: The share of its parent accelerator each unit of
+            resource_key is, or None for a whole accelerator.
+    """
+    name: str
+    resource_key: str
+    count: int
+    label_key: str
+    label_values: List[str]
+    fraction: Optional[float] = None
+
+    @property
+    def share(self) -> float:
+        """The number of whole accelerators the request amounts to."""
+        if self.fraction is None:
+            return self.count
+        return self.count * self.fraction
+
+
+def get_node_accelerators(
+        context: Optional[str],
+        node: 'V1Node') -> Optional[List[plugin_extensions.NodeAccelerator]]:
+    """Returns the accelerators the registered AcceleratorSource lists for a
+    node, or None if no source is registered or it has none for the node."""
+    if not plugin_extensions.AcceleratorSource.is_registered():
+        return None
+    if context is None:
+        context = get_current_kube_config_context_name()
+    assert context is not None
+    return plugin_extensions.AcceleratorSource.list_node_accelerators(
+        context, node.metadata.labels or {}, node.status.capacity or {},
+        node.status.allocatable or {})
+
+
+def _is_accelerator_name(acc_type: str, name: str) -> bool:
+    """Returns whether acc_type is the accelerator name or its alias."""
+    requested, listed = acc_type.lower(), name.lower()
+    return (requested == listed or _ACCELERATOR_NAME_ALIASES.get(
+        requested, requested) == _ACCELERATOR_NAME_ALIASES.get(listed, listed))
+
+
+def _names_accelerator(acc_type: str, name: str) -> bool:
+    """Returns whether a request for acc_type names the accelerator name: the
+    name itself, its alias, or a longer name that starts with it.
+
+    'H100' names 'H100-80GB', while 'H100-80GB-MIG-1g.10gb' does not.
+    """
+    return (_is_accelerator_name(acc_type, name) or
+            name.lower().startswith(f'{acc_type.lower()}-'))
+
+
+def _default_inventory_serves(context: Optional[str], node: 'V1Node',
+                              acc_type: str, accelerator: str) -> bool:
+    """Returns whether the default inventory serves acc_type on a node whose
+    GPU label maps to accelerator.
+
+    It does on a node the AcceleratorSource returns None for. On a node the
+    source lists accelerators for, it does only if acc_type names accelerator.
+    """
+    return (get_node_accelerators(context, node) is None or
+            _names_accelerator(acc_type, accelerator))
+
+
+def resolve_accelerator_request(
+        context: Optional[str],
+        acc_type: str,
+        acc_count: Union[int, float],
+        nodes: Optional[List['V1Node']] = None) -> Optional[AcceleratorRequest]:
+    """Resolves acc_type:acc_count against the AcceleratorSource inventory.
+
+    A count of at least 1 of an accelerator the source lists by name is
+    requested as is, rounded up. A count below 1 of an accelerator the source
+    lists parts of is served by one of the smallest parts whose fraction is at
+    least acc_count, with the fewest compute units. An accelerator the source
+    lists with zero capacity and zero allocatable does not exist on the node.
+
+    For example, if the source lists 'H100-80GB-MIG-1g.10gb' (fraction 0.125),
+    'H100-80GB-MIG-1g.20gb' (0.25, 1 compute unit) and
+    'H100-80GB-MIG-2g.20gb' (0.25, 2 compute units), all with parent
+    'H100-80GB':
+      - 'H100:0.25' is served by one 'H100-80GB-MIG-1g.20gb'.
+      - 'H100-80GB-MIG-1g.10gb:2' is served by two 'H100-80GB-MIG-1g.10gb'.
+      - 'H100:1' returns None: the source lists no accelerator named 'H100',
+        so the default inventory serves it with whole GPUs.
+
+    Returns:
+        The request, or None if no source is registered or the source lists
+        no accelerator that serves acc_type:acc_count, in which case the
+        default resolution applies.
+    """
+    if not plugin_extensions.AcceleratorSource.is_registered():
+        return None
+    if nodes is None:
+        nodes = get_kubernetes_nodes(context=context, consistency=reads.CACHED)
+
+    # Collect the listed accelerators that can serve the request, across all
+    # nodes: for a count of at least 1, the ones named acc_type; for a count
+    # below 1, the parts of acc_type whose fraction is at least acc_count.
+    named: List[plugin_extensions.NodeAccelerator] = []
+    parts: List[plugin_extensions.NodeAccelerator] = []
+    for node in nodes:
+        for acc in get_node_accelerators(context, node) or []:
+            if acc.capacity <= 0 and acc.allocatable <= 0:
+                continue
+            if acc_count >= 1:
+                if _is_accelerator_name(acc_type, acc.name):
+                    named.append(acc)
+            elif (acc_count < 1 and acc.parent is not None and
+                  acc.fraction is not None and acc.fraction >= acc_count and
+                  _names_accelerator(acc_type, acc.parent)):
+                parts.append(acc)
+    if parts:
+        # The smallest fraction that serves the request, so a larger part stays
+        # free for a request that needs it.
+        smallest = min(acc.fraction for acc in parts if acc.fraction)
+        candidates = [acc for acc in parts if acc.fraction == smallest]
+        # Of the parts with that fraction, the ones with the fewest compute
+        # units, e.g. 1g.20gb over 2g.20gb. Only parts with allocatable units
+        # count, so a 1g.20gb with none allocatable does not rule out 2g.20gb.
+        units = [
+            acc.compute_units
+            for acc in candidates
+            if acc.compute_units is not None and acc.allocatable > 0
+        ]
+        if units:
+            candidates = [
+                acc for acc in candidates if acc.compute_units == min(units)
+            ]
+        count = 1
+    elif named:
+        # A request names a listed accelerator, e.g. 'H100-80GB-MIG-1g.10gb:2'.
+        # Listed accelerators are whole units of their resource key, so 1.5 is
+        # rounded up to 2.
+        candidates, count = named, math.ceil(acc_count)
+    else:
+        # The source lists nothing that serves the request. The caller falls
+        # back to the default inventory, or, for a count below 1 or a name
+        # the source claims, treats the request as unserved (see
+        # is_unserved_request).
+        return None
+    # A pod requests one resource key and matches one label key, so pick the
+    # (name, resource key, label key) group that has a node with count
+    # allocatable, then the most allocatable.
+    groups: Dict[Tuple[str, str, str],
+                 List[plugin_extensions.NodeAccelerator]] = (
+                     collections.defaultdict(list))
+    for acc in candidates:
+        groups[(acc.name, acc.resource_key, acc.label_key)].append(acc)
+    (name, resource_key,
+     label_key), group = max(groups.items(),
+                             key=lambda item:
+                             (max(acc.allocatable for acc in item[1]) >= count,
+                              sum(acc.allocatable for acc in item[1]), item[0]))
+    return AcceleratorRequest(name=name,
+                              resource_key=resource_key,
+                              count=count,
+                              label_key=label_key,
+                              label_values=sorted(
+                                  {acc.label_value for acc in group}),
+                              fraction=group[0].fraction)
+
+
+def is_unserved_request(context: Optional[str], acc_type: str,
+                        acc_count: Union[int, float]) -> bool:
+    """Returns whether acc_type:acc_count is a request only an
+    AcceleratorSource serves, and no accelerator the source lists serves it.
+
+    Once a source is registered, a count below 1 is served only by a part, and
+    a name the source claims only by an accelerator the source lists. Neither
+    is served by a whole accelerator of the default inventory.
+    """
+    source = plugin_extensions.AcceleratorSource
+    return (source.is_registered() and
+            (0 < acc_count < 1 or source.claims_name(acc_type)) and
+            resolve_accelerator_request(context, acc_type, acc_count) is None)
+
+
 def _filter_nodes_by_accelerator(
     context: Optional[str],
     nodes: List['V1Node'],
     acc_type: Optional[str],
-    acc_count: Optional[int],
+    acc_count: Optional[Union[int, float]],
     tpu_multi_host_shape: Optional[TPUMultiHostShape] = None,
 ) -> AcceleratorNodeFilterResult:
     """Filters nodes down to the ones a pod requesting acc_type:acc_count
@@ -3351,6 +3591,33 @@ def _filter_nodes_by_accelerator(
         # TPU name (e.g. tpu-v6e-4) must be normalized before the label
         # lookup below, or no node matches.
         acc_type, acc_count = normalize_tpu_accelerator(acc_type, acc_count)
+    request = resolve_accelerator_request(context, acc_type, acc_count)
+    if request is not None:
+        labeled_nodes = []
+        candidate_nodes = []
+        for node in nodes:
+            matching = [
+                acc for acc in get_node_accelerators(context, node) or []
+                if acc.name == request.name and
+                acc.resource_key == request.resource_key
+            ]
+            if not matching:
+                continue
+            labeled_nodes.append(node)
+            if max(acc.allocatable for acc in matching) >= request.count:
+                candidate_nodes.append(node)
+        return AcceleratorNodeFilterResult(labeled_nodes=labeled_nodes,
+                                           candidate_nodes=candidate_nodes,
+                                           acc_type=request.name,
+                                           acc_count=request.count)
+    if is_unserved_request(context, acc_type, acc_count):
+        if acc_count < 1:
+            raise exceptions.ResourcesUnavailableError(
+                f'No part of {acc_type} that is at least {acc_count} of it '
+                'found on the cluster.')
+        raise exceptions.ResourcesUnavailableError(
+            f'No {acc_type} found on the cluster.')
+    acc_count = math.ceil(acc_count)
     gpu_label_key, gpu_label_values, _, _ = (get_accelerator_label_key_values(
         context, acc_type, acc_count))
     if gpu_label_key is None or gpu_label_values is None:
@@ -3362,6 +3629,15 @@ def _filter_nodes_by_accelerator(
         node for node in nodes if gpu_label_key in node.metadata.labels and
         node.metadata.labels[gpu_label_key] in gpu_label_values
     ]
+    if plugin_extensions.AcceleratorSource.is_registered():
+        label_formatter, _ = detect_gpu_label_formatter_from_nodes(nodes)
+        if label_formatter is not None:
+            labeled_nodes = [
+                node for node in labeled_nodes if _default_inventory_serves(
+                    context, node, acc_type,
+                    label_formatter.get_accelerator_from_label_value(
+                        node.metadata.labels[gpu_label_key]))
+            ]
     if is_tpu_on_gke(acc_type):
         # A single-host TPU request needs a node with exactly acc_count
         # chips, and never runs on one VM of a multi-host slice.
@@ -3389,7 +3665,7 @@ def adjust_resources_to_allocatable(
     context: Optional[str],
     dryrun: bool = False,
     accelerator_type: Optional[str] = None,
-    accelerator_count: Optional[int] = None,
+    accelerator_count: Optional[Union[int, float]] = None,
     tpu_multi_host_shape: Optional[TPUMultiHostShape] = None,
 ) -> Tuple[float, float]:
     """Clamps resource requests to the minimum allocatable values across
@@ -3954,6 +4230,11 @@ def get_accelerator_label_key_values(
         return formatter.get_label_key(acc_type), formatter.get_label_values(
             acc_type), tpu_topology_label_key, tpu_topology_label_value
 
+    if not check_mode:
+        request = resolve_accelerator_request(context, acc_type, acc_count)
+        if request is not None:
+            return request.label_key, request.label_values, None, None
+
     has_gpus, cluster_resources = detect_accelerator_resource(context)
     if has_gpus:
         # Check if the cluster has GPU labels setup correctly
@@ -3997,12 +4278,27 @@ def get_accelerator_label_key_values(
                 # If check mode is enabled and we reached so far, we can
                 # conclude that the cluster is setup correctly and return.
                 return None, None, None, None
+            nodes_by_name = {}
+            if plugin_extensions.AcceleratorSource.is_registered():
+                nodes_by_name = {
+                    node.metadata.name: node
+                    for node in get_kubernetes_nodes(context=context,
+                                                     consistency=reads.CACHED)
+                }
             # Search in node_labels to see if any node has the requested
             # GPU type.
             # Note - this only checks if the label is available on a
             # node. It does not (and should not) check if the resource
             # quantity is available since that is dynamic and can change
             # during scheduling.
+            # With an AcceleratorSource registered, a GPU request matches the
+            # label values of every node whose label maps to the same
+            # accelerator as the first matching node, e.g. both
+            # NVIDIA-H100-80GB-HBM3 and NVIDIA-H100-80GB-HBM3-MIG-1g.10gb for
+            # 'H100'. Without one, it matches the first matching node's value.
+            gpu_label_key: Optional[str] = None
+            gpu_accelerator: Optional[str] = None
+            gpu_label_values: List[str] = []
             for node_name, label_list in node_labels.items():
                 node_metadata_labels = dict(label_list)
                 # A single-host request never runs on one VM of a
@@ -4018,6 +4314,11 @@ def get_accelerator_label_key_values(
                                        get_accelerator_from_label_value(value))
                         viable = [value.lower(), accelerator.lower()]
                         if not _accelerator_name_matches(acc_type, viable):
+                            continue
+                        if (node_name in nodes_by_name and
+                                not _default_inventory_serves(
+                                    context, nodes_by_name[node_name], acc_type,
+                                    accelerator)):
                             continue
                         if is_tpu_on_gke(acc_type):
                             assert isinstance(label_formatter,
@@ -4045,7 +4346,18 @@ def get_accelerator_label_key_values(
                                 else:
                                     continue
                         else:
-                            return label, [value], None, None
+                            if not plugin_extensions.AcceleratorSource.\
+                                    is_registered():
+                                return label, [value], None, None
+                            if gpu_label_key is None:
+                                gpu_label_key, gpu_accelerator = (label,
+                                                                  accelerator)
+                            if (label == gpu_label_key and
+                                    accelerator == gpu_accelerator and
+                                    value not in gpu_label_values):
+                                gpu_label_values.append(value)
+            if gpu_label_key is not None:
+                return gpu_label_key, gpu_label_values, None, None
 
             # If no node is found with the requested acc_type, raise error
             with ux_utils.print_exception_no_traceback():
@@ -4167,7 +4479,9 @@ def check_credentials(context: Optional[str],
             return False, f'Failed to communicate with the cluster: {str(e)}'
     except kubernetes.config_exception() as e:
         return False, f'Invalid configuration file: {str(e)}'
-    except kubernetes.max_retry_error():
+    except kubernetes.max_retry_error() as e:
+        if not api_errors.is_timeout(e):
+            return False, f'Failed to communicate with the cluster: {e}'
         return False, ('Failed to communicate with the cluster - timeout. '
                        'Check if your cluster is running and your network '
                        'is stable.')
@@ -4275,15 +4589,17 @@ class PodValidator:
             return None
 
         if isinstance(klass, str):
-            if klass.startswith('list['):
-                match = re.match(r'list\[(.*)\]', klass)
+            # The legacy generator uses list[T]/dict(K, V), v36 uses
+            # dict[K, V], and the v37 Pydantic generator uses List/Dict.
+            if klass.lower().startswith('list['):
+                match = re.match(r'[Ll]ist\[(.*)\]', klass)
                 if match is None:
                     raise ValueError(f'Invalid list type format: {klass}')
                 sub_kls = match.group(1)
                 return [cls.__validate(sub_data, sub_kls) for sub_data in data]
 
-            if klass.startswith('dict('):
-                match = re.match(r'dict\(([^,]*), (.*)\)', klass)
+            if klass.lower().startswith(('dict(', 'dict[')):
+                match = re.match(r'[Dd]ict[\[(]([^,]*), (.*)[\])]', klass)
                 if match is None:
                     raise ValueError(f'Invalid dict type format: {klass}')
                 sub_kls = match.group(2)
@@ -4800,7 +5116,7 @@ class KubernetesInstanceType:
     def __init__(self,
                  cpus: float,
                  memory: float,
-                 accelerator_count: Optional[int] = None,
+                 accelerator_count: Optional[Union[int, float]] = None,
                  accelerator_type: Optional[str] = None):
         self.cpus = cpus
         self.memory = memory
@@ -4826,13 +5142,13 @@ class KubernetesInstanceType:
     def is_valid_instance_type(name: str) -> bool:
         """Returns whether the given name is a valid instance type."""
         pattern = re.compile(
-            r'^(\d+(\.\d+)?CPU--\d+(\.\d+)?GB)(--[\w\d-]+:\d+)?$')
+            r'^(\d+(\.\d+)?CPU--\d+(\.\d+)?GB)(--[\w\d.-]+:\d+(\.\d+)?)?$')
         return bool(pattern.match(name))
 
     @classmethod
     def _parse_instance_type(
-            cls,
-            name: str) -> Tuple[float, float, Optional[int], Optional[str]]:
+        cls, name: str
+    ) -> Tuple[float, float, Optional[Union[int, float]], Optional[str]]:
         """Parses and returns resources from the given InstanceType name
         Returns:
             cpus | float: Number of CPUs
@@ -4841,7 +5157,7 @@ class KubernetesInstanceType:
             accelerator_type | str: Type of accelerator
         """
         pattern = re.compile(
-            r'^(?P<cpus>\d+(\.\d+)?)CPU--(?P<memory>\d+(\.\d+)?)GB(?:--(?P<accelerator_type>[\w\d-]+):(?P<accelerator_count>\d+))?$'  # pylint: disable=line-too-long
+            r'^(?P<cpus>\d+(\.\d+)?)CPU--(?P<memory>\d+(\.\d+)?)GB(?:--(?P<accelerator_type>[\w\d.-]+):(?P<accelerator_count>\d+(\.\d+)?))?$'  # pylint: disable=line-too-long
         )
         match = pattern.match(name)
         if match:
@@ -4850,7 +5166,9 @@ class KubernetesInstanceType:
             accelerator_count = match.group('accelerator_count')
             accelerator_type = match.group('accelerator_type')
             if accelerator_count:
-                accelerator_count = int(accelerator_count)
+                accelerator_count = (int(accelerator_count)
+                                     if accelerator_count.isdigit() else
+                                     float(accelerator_count))
                 accelerator_type = str(accelerator_type)
             else:
                 accelerator_count = None
@@ -4882,8 +5200,12 @@ class KubernetesInstanceType:
         requests in Kubernetes must be int.
         """
         name = f'{cpus}CPU--{memory}GB'
-        # Round up accelerator_count if it is not an int.
-        accelerator_count = math.ceil(accelerator_count)
+        # Round up accelerator_count if it is not an int, unless an
+        # AcceleratorSource may serve the fraction with a part of the
+        # accelerator (see resolve_accelerator_request).
+        if (float(accelerator_count).is_integer() or
+                not plugin_extensions.AcceleratorSource.is_registered()):
+            accelerator_count = math.ceil(accelerator_count)
         if accelerator_count > 0:
             name += f'--{accelerator_type}:{accelerator_count}'
         return cls(cpus=cpus,
@@ -5302,6 +5624,471 @@ def inject_docker_cache_volume(
                 })
 
 
+# Capabilities a task/requester-supplied pod_config may add: the Kubernetes
+# Pod Security Standards baseline add-list, plus IPC_LOCK, which RDMA /
+# InfiniBand workloads (and SkyPilot's own template) need to pin registration
+# memory. Everything else (SYS_ADMIN, NET_ADMIN, SYS_PTRACE, ...) can reach
+# the node or other tenants.
+_TASK_ALLOWED_CAPABILITIES = frozenset({
+    'AUDIT_WRITE',
+    'CHOWN',
+    'DAC_OVERRIDE',
+    'FOWNER',
+    'FSETID',
+    'IPC_LOCK',
+    'KILL',
+    'MKNOD',
+    'NET_BIND_SERVICE',
+    'SETFCAP',
+    'SETGID',
+    'SETPCAP',
+    'SETUID',
+    'SYS_CHROOT',
+})
+
+
+@dataclasses.dataclass(frozen=True)
+class TaskEscalationAllowlist:
+    """The escalation shapes an admin lets task pod_config set.
+
+    All shapes default to off. An admin opts a context in through
+    ``kubernetes.allow_task_escalations`` in the API server's own config
+    (see :func:`get_task_escalation_allowlist`); every field outside these
+    shapes stays rejected.
+    """
+    # runAsUser: 0, at the pod level or on any container.
+    run_as_user_zero: bool = False
+    # privileged: true on any container (which also permits
+    # allowPrivilegeEscalation, implied for a privileged container).
+    privileged: bool = False
+    # hostPath volumes whose path is under one of these absolute prefixes.
+    # Such a volume must be mounted readOnly: a task with a writable mount
+    # under an allowed prefix can plant a symlink there for the next task
+    # (the PodSecurityPolicy allowedHostPaths caveat).
+    host_path_prefixes: Tuple[str, ...] = ()
+    # Prefixes whose hostPath volumes may also be mounted read-write.
+    # A writable prefix is equivalent to root on the node.
+    writable_host_path_prefixes: Tuple[str, ...] = ()
+    # Capabilities a task may add beyond _TASK_ALLOWED_CAPABILITIES.
+    capabilities: FrozenSet[str] = frozenset()
+    # Audiences of projected serviceAccountToken volumes a task may request.
+    # A projection with no audience targets the Kubernetes API and is never
+    # allowed.
+    service_account_token_audiences: Tuple[str, ...] = ()
+
+    @classmethod
+    def from_config(cls, raw: Any) -> 'TaskEscalationAllowlist':
+        """Parses the ``kubernetes.allow_task_escalations`` config value.
+
+        The config schema types the value; this only normalizes (capability
+        names to uppercase, empty strings dropped). ``None``/``{}`` parse to
+        the all-off default.
+        """
+        if raw is None or raw is False or raw == {}:
+            return cls()
+        if not isinstance(raw, dict):
+            raise ValueError(f'Invalid allow_task_escalations value: {raw!r}')
+
+        def _strings(key: str) -> Tuple[str, ...]:
+            # Drop empty/blank entries: an empty audience would match a
+            # projection whose audience Kubernetes defaults to the API
+            # server's, and an empty prefix matches nothing anyway.
+            return tuple(entry for entry in raw.get(key) or []
+                         if isinstance(entry, str) and entry.strip())
+
+        capabilities = _strings('capabilities')
+        return cls(
+            run_as_user_zero=raw.get('run_as_user_zero') is True,
+            privileged=raw.get('privileged') is True,
+            host_path_prefixes=_strings('host_path_prefixes'),
+            writable_host_path_prefixes=_strings('writable_host_path_prefixes'),
+            capabilities=frozenset(str(cap).upper() for cap in capabilities),
+            service_account_token_audiences=_strings(
+                'service_account_token_audiences'))
+
+
+def get_task_escalation_allowlist(
+        cloud_str: str, context: Optional[str]) -> TaskEscalationAllowlist:
+    """The admin's opt-in for escalation fields in task pod_config.
+
+    Read from the API server's own CURRENT config
+    (``get_current_server_region_config``), so neither a task override nor
+    a client config can turn it on — the key is in
+    ``SKIPPED_CLIENT_OVERRIDE_KEYS`` and is not task-overridable — and a
+    job whose submit-time config predates the opt-in still picks it up on
+    its next retry (a consolidated controller replays that older config as
+    its loaded config). The all-off default keeps every escalation field
+    rejected. A controller on its own cluster cannot read the main server's
+    config; jobs there need a resubmit after the opt-in.
+
+    Only Kubernetes has the opt-in. SSH node pools share the pod_config
+    plumbing but keep the default.
+
+    Per the established Kubernetes config semantics, list values from a
+    context are APPENDED to the global ones, while a boolean set in a
+    context REPLACES the global one.
+    """
+    if cloud_str != 'kubernetes':
+        return TaskEscalationAllowlist()
+    raw = skypilot_config.get_current_server_region_config(
+        cloud=cloud_str, keys=('allow_task_escalations',), region=context)
+    return TaskEscalationAllowlist.from_config(raw)
+
+
+def _host_path_access(path: Any, read_only: Tuple[str, ...],
+                      writable: Tuple[str, ...]) -> Optional[str]:
+    """A hostPath ``path``'s access under the admin's prefixes.
+
+    Returns ``'rw'`` when the path falls under a writable prefix, ``'ro'``
+    when under a read-only one, ``None`` otherwise. Fails closed: anything
+    that is not an absolute, ``..``-free path under a prefix gets ``None``
+    (the Kubernetes API server rejects ``..`` in a hostPath; this check
+    does not lean on that). Prefix matching is on path boundaries, so
+    ``/etc/nccl`` covers ``/etc/nccl/topo.xml`` but not ``/etc/nccl2``.
+
+    Spelling only: the API server cannot resolve symlinks on the target
+    node, and kubelet follows them at mount time. Opting a prefix in is the
+    admin vouching for that subtree on the node — the same trust the
+    server-global ``pod_config`` hostPath already requires. A writable
+    prefix goes further: a task can plant a symlink under it for the next
+    task, so a writable prefix is equivalent to root on the node.
+    """
+    if not isinstance(path, str) or not path.startswith('/'):
+        return None
+    if '..' in path.split('/'):
+        return None
+
+    def _under(prefixes: Tuple[str, ...]) -> bool:
+        for prefix in prefixes:
+            if not isinstance(prefix, str) or not prefix.startswith('/'):
+                continue
+            if '..' in prefix.split('/'):
+                continue
+            boundary = prefix.rstrip('/')
+            if path == boundary or path.startswith(boundary + '/'):
+                return True
+        return False
+
+    if _under(writable):
+        return 'rw'
+    if _under(read_only):
+        return 'ro'
+    return None
+
+
+def _projected_service_account_tokens(volume: Dict[str, Any]) -> List[Any]:
+    """The serviceAccountToken projections of a pod_config volume."""
+    sources = (volume.get('projected') or {}).get('sources') or []
+    return [
+        src['serviceAccountToken']
+        for src in sources
+        if isinstance(src, dict) and 'serviceAccountToken' in src
+    ]
+
+
+def _pod_spec_identity_key_conflicts(spec: Dict[str, Any]) -> List[str]:
+    """The pod_config spec fields that hand the pod the API identity itself.
+
+    ``serviceAccountName`` / ``serviceAccount`` (value-qualified: volumes
+    and specs patch-merge by name, so a requester must not redefine an
+    admin's setting) and ``automountServiceAccountToken``.
+    """
+    conflicts = [
+        f'pod_config.spec.{key}={spec[key]!r}' for key in ('serviceAccountName',
+                                                           'serviceAccount')
+        if key in spec
+    ]
+    if spec.get('automountServiceAccountToken') is True:
+        conflicts.append('pod_config.spec.automountServiceAccountToken')
+    return conflicts
+
+
+def _projected_token_volume_conflicts(
+    spec: Dict[str, Any], allowed_audiences: Tuple[str, ...] = ()) -> List[str]:
+    """The projected serviceAccountToken volumes a spec must not keep.
+
+    The violation string carries the token projections, so a requester
+    cannot redefine an admin's volume name with a different projection. A
+    volume is exempt when every one of its projections targets an
+    admin-approved audience — such a token cannot talk to the Kubernetes
+    API (it is an outbound identity, e.g. GCP workload identity
+    federation). A projection with no audience targets the API and is never
+    exempt.
+    """
+    conflicts = []
+    for volume in spec.get('volumes') or []:
+        if not isinstance(volume, dict):
+            continue
+        tokens = _projected_service_account_tokens(volume)
+        if not tokens:
+            continue
+        if all(
+                isinstance(token, dict) and isinstance(token.get(
+                    'audience'), str) and token['audience'] in allowed_audiences
+                for token in tokens):
+            continue
+        conflicts.append(f'pod_config.spec.volumes[{volume.get("name")}]'
+                         f' (projected serviceAccountToken={tokens!r})')
+    return conflicts
+
+
+# Points at the admin opt-in when what got rejected is allowlist-shaped.
+_ESCALATION_ALLOWLIST_HINT = (
+    ' An admin can permit some of these fields in task pod_config by '
+    'setting `kubernetes.allow_task_escalations` in the API server\'s own '
+    'config.')
+
+
+def _escalation_allowlist_hint(violations: List[str]) -> str:
+    joined = ' '.join(violations)
+    if any(marker in joined
+           for marker in ('runAsUser=0', '.privileged', 'hostPath',
+                          'capabilities.add', 'projected serviceAccountToken')):
+        return _ESCALATION_ALLOWLIST_HINT
+    return ''
+
+
+def task_pod_config_escalation_violations(
+        pod_config: Dict[str, Any],
+        allowed: Optional[TaskEscalationAllowlist] = None) -> List[str]:
+    """The privilege-escalation fields present in a ``pod_config``'s spec.
+
+    The strings qualify by value or name where two configs could set the same
+    field differently (nodeName, serviceAccountName, capabilities), so that
+    ``check_client_pod_config_no_escalation`` can tell an admin's own setting
+    from one a requester layered on top of it.
+
+    ``allowed`` is the admin's :class:`TaskEscalationAllowlist`; the shapes
+    it names are not reported. ``None`` (the default) rejects everything,
+    the behavior without an opt-in.
+    """
+    if allowed is None:
+        allowed = TaskEscalationAllowlist()
+    spec = (pod_config or {}).get('spec') or {}
+    if not isinstance(spec, dict):
+        # Schema validity is checked separately by check_pod_config(); nothing
+        # to scan here for a malformed spec.
+        return []
+    violations: List[str] = []
+
+    # Pinning to an arbitrary node bypasses the scheduler and its placement
+    # controls (e.g. landing on a control-plane node).
+    if spec.get('nodeName'):
+        violations.append(f'pod_config.spec.nodeName={spec["nodeName"]!r}')
+    # Sharing host namespaces exposes host processes / network / IPC.
+    for key in ('hostNetwork', 'hostPID', 'hostIPC'):
+        if spec.get(key) is True:
+            violations.append(f'pod_config.spec.{key}')
+    # hostPath mounts arbitrary node paths (e.g. '/') into the pod. The
+    # violation carries the whole hostPath dict: volumes patch-merge by
+    # name, so a requester must not redefine an admin's volume name with a
+    # different path. An admin may open specific path prefixes
+    # through allow_task_escalations.host_path_prefixes; a volume under a
+    # read-only prefix must be mounted readOnly, unless the prefix is also
+    # in writable_host_path_prefixes (a writable prefix is equivalent to
+    # root on the node: a task can plant a symlink under it for the next
+    # task).
+    def _volume_mounts(volume_name: str) -> List[Dict[str, Any]]:
+        mounts = []
+        for containers in (spec.get('containers'), spec.get('initContainers'),
+                           spec.get('ephemeralContainers')):
+            for ctr in containers or []:
+                if not isinstance(ctr, dict):
+                    continue
+                for mount in ctr.get('volumeMounts') or []:
+                    if (isinstance(mount, dict) and
+                            mount.get('name') == volume_name):
+                        mounts.append(mount)
+        return mounts
+
+    for volume in spec.get('volumes') or []:
+        if isinstance(volume, dict) and volume.get('hostPath'):
+            host_path = volume.get('hostPath')
+            path = host_path.get('path') if isinstance(host_path,
+                                                       dict) else None
+            name = volume.get('name', '<unnamed>')
+            access = _host_path_access(path, allowed.host_path_prefixes,
+                                       allowed.writable_host_path_prefixes)
+            if access is None:
+                violations.append(f'pod_config.spec.volumes[{name}].hostPath='
+                                  f'{volume["hostPath"]!r}')
+            elif access == 'ro':
+                # A mount this layer writes for a read-only-prefix volume
+                # must say readOnly: true -- a read-write one would let a
+                # task plant a symlink under the prefix for the next task.
+                # Omission is refused too: the provenance of this layer is
+                # lost once a managed job reaches a dedicated controller
+                # (its shipped config is read as server config there), so
+                # the rendered check cannot be relied on to catch it. Mounts
+                # from other layers (the template, the server's pod_config)
+                # are not this layer's and are judged on the rendered pod.
+                if any(
+                        mount.get('readOnly') is not True
+                        for mount in _volume_mounts(name)):
+                    violations.append(
+                        f'pod_config.spec.volumes[{name}].hostPath'
+                        ' (read-write mount of a read-only prefix)')
+
+    # Pod-level securityContext running as root.
+    pod_sc = spec.get('securityContext') or {}
+    if (isinstance(pod_sc, dict) and pod_sc.get('runAsUser') == 0 and
+            not allowed.run_as_user_zero):
+        violations.append('pod_config.spec.securityContext.runAsUser=0')
+
+    # Per-container escalation, across every container kind.
+    def _check_containers(containers: Any, kind: str) -> None:
+        for ctr in containers or []:
+            if not isinstance(ctr, dict):
+                continue
+            name = ctr.get('name', '<unnamed>')
+            sc = ctr.get('securityContext') or {}
+            if not isinstance(sc, dict):
+                continue
+            base = f'pod_config.spec.{kind}[{name}].securityContext'
+            if sc.get('privileged') is True and not allowed.privileged:
+                violations.append(f'{base}.privileged')
+            # Kubernetes treats allowPrivilegeEscalation as always true for
+            # a privileged container, so the privileged opt-in covers it.
+            if (sc.get('allowPrivilegeEscalation') is True and
+                    not allowed.privileged):
+                violations.append(f'{base}.allowPrivilegeEscalation')
+            caps = sc.get('capabilities') or {}
+            if isinstance(caps, dict) and caps.get('add'):
+                added = [
+                    str(cap)
+                    for cap in caps['add']
+                    if str(cap).upper() not in _TASK_ALLOWED_CAPABILITIES and
+                    str(cap).upper() not in allowed.capabilities
+                ]
+                if added:
+                    violations.append(
+                        f'{base}.capabilities.add[{",".join(added)}]')
+            if sc.get('runAsUser') == 0 and not allowed.run_as_user_zero:
+                violations.append(f'{base}.runAsUser=0')
+
+    _check_containers(spec.get('containers'), 'containers')
+    _check_containers(spec.get('initContainers'), 'initContainers')
+    _check_containers(spec.get('ephemeralContainers'), 'ephemeralContainers')
+
+    # Attaching or re-mounting a ServiceAccount identity (e.g. the API
+    # server's own skypilot-api-sa, whose ClusterRole holds cluster-wide
+    # RBAC) would run the pod under that identity -- a cluster takeover
+    # (GHSA-4p22 Sink B). These are the same fields `remote_identity: NONE`
+    # refuses, so reuse that list. `remote_identity` itself is guarded
+    # separately (Kubernetes._refuse_task_fixed_service_account).
+    # serviceAccountName / serviceAccount / automountServiceAccountToken
+    # hand the pod the API identity itself; they have no allowlist shape.
+    violations.extend(_pod_spec_identity_key_conflicts(spec))
+    # A projected serviceAccountToken volume is exempt when every one of its
+    # projections targets an admin-approved audience: such a token cannot
+    # talk to the Kubernetes API (it is an outbound identity, e.g. GCP
+    # workload identity federation). A projection with no audience targets
+    # the API and is never exempt.
+    violations.extend(
+        _projected_token_volume_conflicts(
+            spec, allowed.service_account_token_audiences))
+    return violations
+
+
+def check_task_pod_config_no_escalation(
+        pod_config: Dict[str, Any],
+        allowed: Optional[TaskEscalationAllowlist] = None) -> None:
+    """Rejects privilege-escalating fields in a *task-supplied* pod_config.
+
+    A task's ``config.kubernetes.pod_config`` is untrusted input: the API
+    server merges it into the pod it then creates with its own Kubernetes
+    credentials. Without a check, a plain ``user``-role caller could set
+    ``privileged`` + ``hostPath: /`` + ``nodeName`` and land a pod that is
+    root on a node (GHSA-4p22). This rejects the dangerous fields, mirroring
+    the Kubernetes Pod Security Standards baseline/restricted profiles.
+
+    Only the untrusted task override is passed here -- never the merged
+    result and never the trusted server-global ``kubernetes.pod_config``,
+    which SkyPilot admins legitimately use to emit ``privileged`` (FUSE
+    daemonset) and ``hostPath`` (volumes feature). Benign fields
+    (tolerations, nodeSelector, resources, imagePullSecrets, ...) are not
+    listed and pass through untouched.
+
+    ``allowed`` is the admin's ``kubernetes.allow_task_escalations`` (see
+    :func:`get_task_escalation_allowlist`); the shapes it names are
+    permitted, everything else stays rejected.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: if any escalation field is set.
+    """
+    violations = task_pod_config_escalation_violations(pod_config, allowed)
+    if violations:
+        raise exceptions.InvalidSkyPilotConfigError(
+            'The task config.kubernetes.pod_config contains fields that '
+            'would let the task pod escalate to the node / host or run under '
+            'another identity, which is not allowed for task-supplied '
+            'overrides: ' + ', '.join(violations) +
+            '. These fields are only permitted in the admin-managed '
+            'server-global kubernetes.pod_config. Remove them, or use the '
+            'dedicated features (e.g. volumes) instead.' +
+            _escalation_allowlist_hint(violations))
+
+
+def check_client_pod_config_no_escalation(
+        effective_pod_config: Dict[str, Any],
+        server_pod_config: Dict[str, Any],
+        allowed: Optional[TaskEscalationAllowlist] = None) -> None:
+    """Rejects escalation fields a requester's config layered over the
+    server's own pod_config.
+
+    On the API server, the loaded config during a request already carries the
+    requester's client config (``override_skypilot_config`` in the request
+    executor), and ``kubernetes.pod_config`` is not among the skipped client
+    override keys -- so the "server-global" pod_config is not fully trusted
+    either (GHSA-4p22). This diffs the effective pod_config against the
+    server's own (``get_server_region_config``) and rejects escalation fields
+    the requester introduced or changed. A field the admin's own config
+    already sets, with the same value, is left alone.
+
+    ``allowed`` is the admin's ``kubernetes.allow_task_escalations``; the
+    shapes it names are exempt on both sides of the diff.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: if the requester's layer
+            introduced or changed an escalation field.
+    """
+    server_violations = set(
+        task_pod_config_escalation_violations(server_pod_config, allowed))
+    extra = [
+        violation for violation in task_pod_config_escalation_violations(
+            effective_pod_config, allowed) if violation not in server_violations
+    ]
+    if extra:
+        raise exceptions.InvalidSkyPilotConfigError(
+            'Your SkyPilot config\'s kubernetes.pod_config contains fields '
+            'that would let the task pod escalate to the node / host or run '
+            'under another identity: ' + ', '.join(extra) +
+            '. These fields can only be set by an admin, in the API server\'s '
+            'config. Remove them from your ~/.sky/config.yaml, or use the '
+            'dedicated features (e.g. volumes) instead.' +
+            _escalation_allowlist_hint(extra))
+
+
+def check_request_pod_config_no_escalation(context: Optional[str]) -> None:
+    """Submit-time counterpart of the client-config pod_config check.
+
+    For managed jobs and services, the requester's config travels with the
+    request and is read as the controller's server config, so the launch-time
+    diff in ``resolve_effective_pod_config`` cannot tell the layers apart
+    there. This runs on the main API server, where they are still distinct
+    (GHSA-4p22).
+    """
+    effective = skypilot_config.get_effective_region_config(
+        cloud='kubernetes',
+        region=context,
+        keys=('pod_config',),
+        default_value={})
+    server = skypilot_config.get_server_region_config(
+        cloud='kubernetes', keys=('pod_config',), region=context) or {}
+    check_client_pod_config_no_escalation(
+        effective, server, get_task_escalation_allowlist('kubernetes', context))
+
+
 def resolve_effective_pod_config(
     cluster_config_overrides: Dict[str, Any],
     cloud: Optional[clouds.Cloud] = None,
@@ -5326,12 +6113,30 @@ def resolve_effective_pod_config(
         region=context_str,
         keys=('pod_config',),
         default_value={})
+    # The loaded config on the API server already carries the requester's
+    # client config (override_skypilot_config in the request executor), and
+    # pod_config is not among the skipped client-override keys -- so
+    # kubernetes_config is not fully trusted either. Diff it against the
+    # server's own pod_config and reject escalation fields the requester
+    # introduced or changed (GHSA-4p22). Off-server the two reads come from
+    # the same config, so this is a no-op for local use. The admin's
+    # escalation allowlist is read from the server's own config too, so a
+    # task or client config can never widen it.
+    server_pod_config = skypilot_config.get_server_region_config(
+        cloud=cloud_str, keys=('pod_config',), region=context_str) or {}
+    allowlist = get_task_escalation_allowlist(cloud_str, context_str)
+    check_client_pod_config_no_escalation(kubernetes_config, server_pod_config,
+                                          allowlist)
     override_pod_config = config_utils.get_cloud_config_value_from_dict(
         dict_config=cluster_config_overrides,
         cloud=cloud_str,
         region=context_str,
         keys=('pod_config',),
         default_value={})
+    # The task override is untrusted: reject privilege-escalating fields
+    # before folding it into the pod the API server creates with its own
+    # credentials (GHSA-4p22).
+    check_task_pod_config_no_escalation(override_pod_config, allowlist)
     config_utils.merge_k8s_configs(kubernetes_config, override_pod_config)
     return kubernetes_config
 
@@ -5342,18 +6147,8 @@ def pod_spec_identity_conflicts(spec: Dict[str, Any]) -> List[str]:
     ``remote_identity: NONE`` refuses any of them, so callers that decide
     whether NONE can apply share this one list.
     """
-    conflicts = [
-        f'pod_config.spec.{key}' for key in ('serviceAccountName',
-                                             'serviceAccount') if key in spec
-    ]
-    if spec.get('automountServiceAccountToken') is True:
-        conflicts.append('pod_config.spec.automountServiceAccountToken')
-    for volume in spec.get('volumes') or []:
-        sources = (volume.get('projected') or {}).get('sources') or []
-        if any('serviceAccountToken' in src for src in sources):
-            conflicts.append(f'pod_config.spec.volumes[{volume.get("name")}]'
-                             ' (projected serviceAccountToken)')
-    return conflicts
+    return (_pod_spec_identity_key_conflicts(spec) +
+            _projected_token_volume_conflicts(spec))
 
 
 def combine_pod_fields(cluster_yaml_obj: Dict[str, Any],
@@ -5390,6 +6185,197 @@ def register_pod_config_hook(hook: PodConfigHook) -> None:
     """
     if hook not in _POD_CONFIG_HOOKS:
         _POD_CONFIG_HOOKS.append(hook)
+
+
+def _spec_volume_mounts(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    mounts: List[Dict[str, Any]] = []
+    for key in ('containers', 'initContainers'):
+        for container in spec.get(key) or []:
+            if isinstance(container, dict):
+                mounts.extend(m for m in container.get('volumeMounts') or []
+                              if isinstance(m, dict))
+    return mounts
+
+
+def cross_layer_read_write_mount_violations(
+        server_pod_config: Dict[str, Any], untrusted_pod_config: Dict[str, Any],
+        allowed: TaskEscalationAllowlist) -> List[str]:
+    """Read-write mounts of read-only-prefix volumes across untrusted layers.
+
+    The per-layer check sees a volume and its mount only when one layer has
+    both. A requester can split them: the hostPath volume in its client
+    config, a mount of it without ``readOnly`` in the task. This checks the
+    MERGED untrusted pod_config (server + client config + task override):
+    a hostPath volume under a read-only allowlist prefix that the server does
+    not define with that same hostPath, mounted by a mount the server does
+    not define verbatim, must be mounted ``readOnly: true``. Mounts the
+    server defines verbatim are the admin's (e.g. a subPath patch relying on
+    the template's readOnly) and are left to the rendered check.
+    """
+    if not allowed.host_path_prefixes:
+        return []
+    server_spec = (server_pod_config or {}).get('spec') or {}
+    spec = (untrusted_pod_config or {}).get('spec') or {}
+    if not isinstance(spec, dict):
+        return []
+    if not isinstance(server_spec, dict):
+        server_spec = {}
+    server_host_paths = {
+        v.get('name'): v.get('hostPath')
+        for v in server_spec.get('volumes') or []
+        if isinstance(v, dict)
+    }
+    read_only_names = set()
+    for volume in spec.get('volumes') or []:
+        if not (isinstance(volume, dict) and volume.get('hostPath')):
+            continue
+        name = volume.get('name')
+        if (name in server_host_paths and
+                server_host_paths[name] == volume.get('hostPath')):
+            continue
+        host_path = volume.get('hostPath')
+        path = host_path.get('path') if isinstance(host_path, dict) else None
+        if _host_path_access(path, allowed.host_path_prefixes,
+                             allowed.writable_host_path_prefixes) == 'ro':
+            read_only_names.add(name)
+    if not read_only_names:
+        return []
+    server_mounts = _spec_volume_mounts(server_spec)
+    violations = []
+    for mount in _spec_volume_mounts(spec):
+        if mount.get('name') not in read_only_names or mount in server_mounts:
+            continue
+        if mount.get('readOnly') is not True:
+            violations.append(f'pod_config.spec.volumes[{mount.get("name")}]'
+                              '.hostPath (read-write mount of a read-only '
+                              'prefix)')
+    return sorted(set(violations))
+
+
+def check_task_pod_config_no_cross_layer_rw_mounts(
+        cluster_config_overrides: Dict[str, Any],
+        contexts: List[Optional[str]]) -> None:
+    """Submit-time check of the client config and the task override together.
+
+    For managed jobs and services, the controller reads the submit-time
+    config snapshot as its server config, so it cannot tell a client-config
+    volume from an admin's. This runs on the main API server, where the
+    layers are still distinct, for every context the task may land on.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: on a violation.
+    """
+    for context in contexts:
+        allowed = get_task_escalation_allowlist('kubernetes', context)
+        if not allowed.host_path_prefixes:
+            continue
+        merged = copy.deepcopy(
+            skypilot_config.get_effective_region_config(cloud='kubernetes',
+                                                        region=context,
+                                                        keys=('pod_config',),
+                                                        default_value={}) or {})
+        override = config_utils.get_cloud_config_value_from_dict(
+            dict_config=cluster_config_overrides or {},
+            cloud='kubernetes',
+            region=context,
+            keys=('pod_config',),
+            default_value={}) or {}
+        config_utils.merge_k8s_configs(merged, copy.deepcopy(override))
+        server = skypilot_config.get_server_region_config(
+            cloud='kubernetes', keys=('pod_config',), region=context) or {}
+        violations = cross_layer_read_write_mount_violations(
+            server, merged, allowed)
+        if violations:
+            raise exceptions.InvalidSkyPilotConfigError(
+                'The task config and your SkyPilot config together mount a '
+                'hostPath volume under a read-only allowlist prefix '
+                'read-write: ' + ', '.join(violations) + '. Set '
+                '`readOnly: true` on the mount; read-write mounts need the '
+                'prefix in '
+                '`kubernetes.allow_task_escalations.writable_host_path_prefixes`.'
+            )
+
+
+def _refuse_rendered_rw_mounts(rendered_node_config: Dict[str, Any],
+                               combined_pod_config: Dict[str, Any],
+                               context: Optional[str]) -> None:
+    """Raises if a read-only-prefix volume renders with a read-write mount.
+
+    A hostPath volume under a ``host_path_prefixes`` prefix that an
+    untrusted layer (task override or client config) introduced must be
+    mounted ``readOnly`` in the final, rendered pod: a read-write mount
+    would let a task plant a symlink under the prefix for the next task.
+    Only the rendered pod can decide this -- a patch mount that omits
+    ``readOnly`` inherits it from the rendered template, and a mount from a
+    layer the patch alone cannot see pairs with the volume only after the
+    merge -- so this runs in ``combine_pod_config_fields``, after every
+    layer has merged. Volumes the server's own config defines are the
+    admin's and are not checked.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: if such a volume is mounted
+            read-write in the rendered pod.
+    """
+    allowlist = get_task_escalation_allowlist('kubernetes', context)
+    if not allowlist.host_path_prefixes:
+        return
+    # The server's CURRENT pod_config: on a consolidated controller the loaded
+    # config is the job's submit-time snapshot, which already carries the
+    # requester's client config, so a client volume would pass as the admin's.
+    # (A dedicated controller only has that snapshot; the submit-time
+    # check_task_pod_config_no_cross_layer_rw_mounts covers it.)
+    server_pod_config = skypilot_config.get_current_server_region_config(
+        cloud='kubernetes', keys=('pod_config',), region=context) or {}
+    server_spec = (server_pod_config or {}).get('spec') or {}
+    # A volume is the admin's only if the server's pod_config defines it
+    # with this very hostPath: a task can reuse the NAME of an admin volume
+    # (whose mount is read-write) and repoint it at a read-only prefix.
+    server_host_paths = {
+        volume.get('name'): volume.get('hostPath')
+        for volume in (server_spec.get('volumes') or [] if isinstance(
+            server_spec, dict) else [])
+        if isinstance(volume, dict)
+    }
+    combined_spec = (combined_pod_config or {}).get('spec') or {}
+    if not isinstance(combined_spec, dict):
+        return
+    read_only_names = set()
+    for volume in combined_spec.get('volumes') or []:
+        if not (isinstance(volume, dict) and volume.get('hostPath')):
+            continue
+        name = volume.get('name')
+        if not isinstance(name, str):
+            continue
+        if (name in server_host_paths and
+                server_host_paths[name] == volume.get('hostPath')):
+            continue
+        host_path = volume.get('hostPath')
+        path = host_path.get('path') if isinstance(host_path, dict) else None
+        if _host_path_access(path, allowlist.host_path_prefixes,
+                             allowlist.writable_host_path_prefixes) == 'ro':
+            read_only_names.add(name)
+    if not read_only_names:
+        return
+    rendered_spec = (rendered_node_config or {}).get('spec') or {}
+    if not isinstance(rendered_spec, dict):
+        return
+    for containers in (rendered_spec.get('containers'),
+                       rendered_spec.get('initContainers'),
+                       rendered_spec.get('ephemeralContainers')):
+        for ctr in containers or []:
+            if not isinstance(ctr, dict):
+                continue
+            for mount in ctr.get('volumeMounts') or []:
+                if (isinstance(mount, dict) and
+                        mount.get('name') in read_only_names and
+                        mount.get('readOnly') is not True):
+                    raise exceptions.InvalidSkyPilotConfigError(
+                        'The task config.kubernetes.pod_config introduces '
+                        f'the hostPath volume {mount.get("name")!r} under a '
+                        'read-only allowlist prefix, and the rendered pod '
+                        'mounts it read-write. Read-write mounts need the '
+                        'prefix in `kubernetes.allow_task_escalations.'
+                        'writable_host_path_prefixes`.')
 
 
 def combine_pod_config_fields(
@@ -5446,6 +6432,18 @@ def combine_pod_config_fields(
     config_utils.merge_k8s_configs(
         merged_cluster_yaml_obj['available_node_types']['ray_head_default']
         ['node_config'], kubernetes_config)
+    # Whether a mount is read-write can only be decided on the RENDERED pod:
+    # merge_k8s_configs preserves fields a patch omits, so a mount that omits
+    # readOnly inherits it from the rendered template (e.g. GPUDirect TCPX's
+    # read-only libraries mounts). Volumes under a read-only allowlist prefix
+    # that an untrusted layer introduced are re-checked here, after every
+    # layer has merged.
+    # Kubernetes only: SSH node pools have no opt-in, and reading the
+    # Kubernetes policy for them would refuse admin-set SSH mounts.
+    if not isinstance(cloud, clouds.SSH):
+        _refuse_rendered_rw_mounts(
+            merged_cluster_yaml_obj['available_node_types']['ray_head_default']
+            ['node_config'], kubernetes_config, context)
     for hook in _POD_CONFIG_HOOKS:
         hook(merged_cluster_yaml_obj, cluster_config_overrides, context)
     return merged_cluster_yaml_obj
@@ -5752,6 +6750,61 @@ def _deserializing_api_client() -> Any:
     # Deserializing needs no cluster configuration.
     return kubernetes.kubernetes.client.ApiClient(
         kubernetes.kubernetes.client.Configuration())
+
+
+def normalize_pod_resource_quantities(pod_spec: Dict[str, Any]) -> None:
+    """Normalize resource quantities in a PodSpec in place before sending.
+
+    Kubernetes accepts numeric quantities, but the v37 Python client validates
+    request bodies with Pydantic and requires strings. Keep the internal
+    provisioning config numeric; normalize only the final outgoing pod spec.
+    """
+
+    def normalize_quantity_map(quantities):
+        for name, value in quantities.items():
+            # Do not turn invalid null/bool values into strings.
+            if type(value) in (int, float):
+                quantities[name] = str(value)
+
+    def normalize_resource_field_ref(owner):
+        selector = owner.get('resourceFieldRef') or {}
+        divisor = selector.get('divisor')
+        if type(divisor) in (int, float):
+            selector['divisor'] = str(divisor)
+
+    normalize_quantity_map(pod_spec.get('overhead') or {})
+    resource_owners = [pod_spec]
+    for field in ('containers', 'initContainers', 'ephemeralContainers'):
+        containers = pod_spec.get(field) or []
+        resource_owners.extend(containers)
+        for container in containers:
+            for env in container.get('env') or []:
+                normalize_resource_field_ref(env.get('valueFrom') or {})
+    for volume in pod_spec.get('volumes') or []:
+        # Downward API resource selectors can appear in standalone volumes or
+        # within projected volumes, as well as in container environment vars.
+        downward_apis = [volume.get('downwardAPI') or {}]
+        projected = volume.get('projected') or {}
+        downward_apis.extend(
+            source.get('downwardAPI') or {}
+            for source in projected.get('sources') or [])
+        for downward_api in downward_apis:
+            for item in downward_api.get('items') or []:
+                normalize_resource_field_ref(item)
+        empty_dir = volume.get('emptyDir')
+        if empty_dir is not None:
+            size_limit = empty_dir.get('sizeLimit')
+            if type(size_limit) in (int, float):
+                empty_dir['sizeLimit'] = str(size_limit)
+        # Generic ephemeral volumes embed a PVC whose storage quantities are
+        # also validated as strings by the generated Pod/Deployment APIs.
+        ephemeral = volume.get('ephemeral') or {}
+        claim_template = ephemeral.get('volumeClaimTemplate') or {}
+        resource_owners.append(claim_template.get('spec') or {})
+    for owner in resource_owners:
+        resources = owner.get('resources') or {}
+        for field in ('requests', 'limits'):
+            normalize_quantity_map(resources.get(field) or {})
 
 
 def get_unlabeled_accelerator_nodes(context: Optional[str] = None) -> List[Any]:
@@ -6401,9 +7454,14 @@ def get_skypilot_pods(context: Optional[str] = None) -> List[Any]:
             context, consistency=reads.CACHED).list_pod_for_all_namespaces(
                 label_selector=provision_constants.TAG_SKYPILOT_CLUSTER_NAME,
                 _request_timeout=kubernetes.API_TIMEOUT).items
-    except kubernetes.max_retry_error():
+    except kubernetes.max_retry_error() as e:
+        if api_errors.is_timeout(e):
+            error_msg = ('Timed out trying to get SkyPilot pods from '
+                         'Kubernetes cluster.')
+        else:
+            error_msg = f'Kubernetes API request failed: {e}.'
         raise exceptions.ResourcesUnavailableError(
-            'Timed out trying to get SkyPilot pods from Kubernetes cluster. '
+            f'{error_msg} '
             'Please check if the cluster is healthy and retry. To debug, run: '
             'kubectl get pods --selector=skypilot-cluster-name --all-namespaces'
         ) from None

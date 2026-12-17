@@ -17,16 +17,21 @@ from unittest.mock import patch
 
 import kubernetes
 import pytest
+import urllib3
 import yaml
 
 from sky import exceptions
 from sky import models
+from sky import skypilot_config
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.catalog import kubernetes_catalog
+from sky.clouds import kubernetes as kubernetes_cloud
+from sky.provision.kubernetes import api_errors
 from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import utils
 from sky.skylet import constants
 from sky.utils import annotations
+from sky.utils import config_utils
 
 pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
 
@@ -35,6 +40,8 @@ pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
 def test_get_kubernetes_nodes():
     with patch('sky.provision.kubernetes.utils.kubernetes.api_client'
               ) as mock_api_client:
+        # Only call_api(), as before v37, so the read raises the 401 itself.
+        mock_api_client.return_value = mock.Mock(spec=['call_api'])
         mock_api_client.return_value.call_api.side_effect = kubernetes.client.rest.ApiException(
             status=401)
         with pytest.raises(exceptions.KubeAPIUnreachableError):
@@ -113,6 +120,95 @@ def test_register_context_unreachable_check_is_idempotent(unreachable_checks):
     utils.register_context_unreachable_check(check)
     utils.register_context_unreachable_check(check)
     assert unreachable_checks == [check]
+
+
+_NODE_TIMEOUT = (r'^Timed out when trying to get node info from Kubernetes '
+                 r'cluster\. Please check')
+_NODE_FAILED = (r'^Failed to communicate with Kubernetes cluster when trying '
+                r'to get node info: .*')
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     _NODE_FAILED + 'CERTIFICATE_VERIFY_FAILED'),
+    (urllib3.exceptions.NewConnectionError(
+        None, 'Connection refused'), _NODE_FAILED + 'Connection refused'),
+    (urllib3.exceptions.ConnectTimeoutError('connect timed out'),
+     _NODE_TIMEOUT),
+    (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/nodes',
+                                         'read timed out'), _NODE_TIMEOUT),
+    (urllib3.exceptions.ProxyError(
+        'Unable to connect to proxy',
+        urllib3.exceptions.ConnectTimeoutError('connect timed out')),
+     _NODE_TIMEOUT),
+    (urllib3.exceptions.ProxyError(
+        'Unable to connect to proxy',
+        urllib3.exceptions.NewConnectionError(
+            None, 'Connection refused')), _NODE_FAILED + 'Connection refused'),
+    (None, _NODE_TIMEOUT),
+])
+def test_unreachable_message_names_the_cause(unreachable_checks, reason,
+                                             expected):
+    """Only a timeout reads as one; other connect failures show the cause."""
+
+    @utils._retry_on_error(resource_type='node')
+    def list_nodes(*, context):
+        raise urllib3.exceptions.MaxRetryError(None, '/api/v1/nodes', reason)
+
+    with patch('sky.provision.kubernetes.utils.time.sleep'):
+        with pytest.raises(exceptions.KubeAPIUnreachableError) as e:
+            list_nodes(context='ctx')
+    assert re.search(expected, str(e.value)), str(e.value)
+
+
+def test_proxy_error_without_original_error_is_not_a_timeout():
+    """urllib3 before 1.25 does not set `ProxyError.original_error`."""
+    proxy_error = urllib3.exceptions.ProxyError(
+        'Cannot connect to proxy.',
+        urllib3.exceptions.ConnectTimeoutError('connect timed out'))
+    del proxy_error.original_error
+    assert not api_errors.is_timeout(
+        urllib3.exceptions.MaxRetryError(None, '/api/v1/nodes', proxy_error))
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     r'^Failed to communicate with the cluster: .*CERTIFICATE_VERIFY_FAILED'),
+    (urllib3.exceptions.ConnectTimeoutError('connect timed out'),
+     r'^Failed to communicate with the cluster - timeout\.'),
+])
+def test_check_credentials_names_the_cause(monkeypatch, reason, expected):
+    """`sky check` reports a TLS failure as itself, not as a timeout."""
+    monkeypatch.setattr(utils, 'get_namespace', lambda **_: 'default')
+    core = mock.MagicMock()
+    core.list_namespaced_pod.side_effect = urllib3.exceptions.MaxRetryError(
+        None, '/api/v1/namespaces/default/pods', reason)
+    monkeypatch.setattr(utils.reads, 'core_api', lambda *_, **__: core)
+    ok, message = utils.check_credentials('ctx')
+    assert not ok
+    assert re.search(expected, message), message
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     r'^Kubernetes API request failed: .*CERTIFICATE_VERIFY_FAILED.*'
+     r'Please check'),
+    (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/pods',
+                                         'read timed out'),
+     r'^Timed out trying to get SkyPilot pods from Kubernetes cluster\. '
+     r'Please check'),
+])
+def test_get_skypilot_pods_names_the_cause(monkeypatch, reason, expected):
+    core = mock.MagicMock()
+    core.list_pod_for_all_namespaces.side_effect = (
+        urllib3.exceptions.MaxRetryError(None, '/api/v1/pods', reason))
+    monkeypatch.setattr(utils.reads, 'core_api', lambda *_, **__: core)
+    with pytest.raises(exceptions.ResourcesUnavailableError) as e:
+        utils.get_skypilot_pods(context='ctx')
+    assert re.search(expected, str(e.value)), str(e.value)
 
 
 @pytest.mark.parametrize('status,headers,expected', [
@@ -1045,6 +1141,28 @@ def test_get_accelerator_label_key_values_gke_rtx_pro_6000(accelerator):
             1) == (label_key, ['nvidia-rtx-pro-6000'], None, None)
 
 
+@pytest.mark.parametrize(
+    'accelerator',
+    ['RTXPRO-6000-BLACKWELL-SERVER-EDITION', 'RTXPRO6000', 'RTX-PRO-6000'])
+def test_get_accelerator_label_key_values_gfd_rtx_pro_6000(accelerator):
+    """All RTX PRO 6000 names find a GFD node labeled
+    NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition."""
+    label_key = utils.GFDLabelFormatter.LABEL_KEY
+    label_value = 'NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition'
+    node_labels = {'gpu-node': [(label_key, label_value)]}
+    with mock.patch('sky.skypilot_config.get_effective_region_config',
+                    return_value=None), \
+         mock.patch('sky.provision.kubernetes.utils.detect_accelerator_resource',
+                    return_value=(True, set())), \
+         mock.patch('sky.provision.kubernetes.utils.detect_gpu_label_formatter',
+                    return_value=(utils.GFDLabelFormatter(), node_labels)):
+        assert utils.get_accelerator_label_key_values('eks-context',
+                                                      accelerator,
+                                                      1) == (label_key,
+                                                             [label_value
+                                                             ], None, None)
+
+
 @pytest.mark.parametrize('accelerator', ['RTX-PRO-6000', 'RTXPRO6000'])
 def test_gke_autoscaler_node_pool_rtx_pro_6000(accelerator):
     """A GKE autoscaling node pool of nvidia-rtx-pro-6000 GPUs, which may
@@ -1536,8 +1654,7 @@ spec:
         self._check_pod_config(
             container_without_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.containers: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.containers:')
 
     def test_missing_required_volume_name(self):
         """Test with missing required volume name."""
@@ -1552,8 +1669,7 @@ spec:
         self._check_pod_config(
             volume_without_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.volumes: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.volumes:')
 
     def test_missing_required_container_env_name(self):
         """Test with missing required container env name."""
@@ -1571,8 +1687,7 @@ spec:
         self._check_pod_config(
             container_without_env_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.containers.env: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.containers.env:')
 
     def test_missing_optional_container_image(self):
         """Test with missing optional container image."""
@@ -1588,11 +1703,9 @@ spec:
         spec_without_containers = '''
 spec: {}'''
 
-        self._check_pod_config(
-            spec_without_containers,
-            False,
-            expected_error_msg=
-            'Validation error in spec: Invalid value for `containers`')
+        self._check_pod_config(spec_without_containers,
+                               False,
+                               expected_error_msg='Validation error in spec:')
 
     def test_valid_field_invalid_type(self):
         """Test with valid field but invalid type.
@@ -7416,6 +7529,1015 @@ def test_get_cluster_uid_rereads_after_kubeconfig_changes(
         assert core.read_namespace.call_count == 2
 
 
+# ---------------------------------------------------------------------------
+# GHSA-4p22: a task-supplied kubernetes.pod_config override must not be able
+# to turn a task pod into a privileged / host-escape pod. The API server
+# merges the untrusted override into the pod it creates with its own
+# credentials, so dangerous fields have to be rejected at the chokepoint
+# (resolve_effective_pod_config) BEFORE the merge — and only on the
+# task-supplied override, never on the trusted server-global pod_config
+# (SkyPilot itself legitimately emits privileged / hostPath for its own
+# FUSE daemonset and volumes feature).
+# ---------------------------------------------------------------------------
+
+
+def _attack_override(spec_extra: dict) -> dict:
+    """A cluster_config_overrides carrying a hostile pod_config fragment."""
+    return {'kubernetes': {'pod_config': {'spec': spec_extra}}}
+
+
+@pytest.mark.parametrize(
+    'spec_extra,expect_field',
+    [
+        # nodeName: pin the pod onto an arbitrary node, bypassing the scheduler.
+        ({
+            'nodeName': 'victim-control-plane'
+        }, 'nodeName'),
+        # host namespaces: share the host's process/network/IPC namespace.
+        ({
+            'hostPID': True
+        }, 'hostPID'),
+        ({
+            'hostNetwork': True
+        }, 'hostNetwork'),
+        ({
+            'hostIPC': True
+        }, 'hostIPC'),
+        # hostPath: mount the node's filesystem (e.g. path: '/') into the pod.
+        ({
+            'volumes': [{
+                'name': 'host',
+                'hostPath': {
+                    'path': '/'
+                }
+            }]
+        }, 'hostPath'),
+        # privileged container: disables most container security mechanisms.
+        ({
+            'containers': [{
+                'name': 'ray',
+                'securityContext': {
+                    'privileged': True
+                }
+            }]
+        }, 'privileged'),
+        # allowPrivilegeEscalation on an init container.
+        ({
+            'initContainers': [{
+                'name': 'init',
+                'securityContext': {
+                    'allowPrivilegeEscalation': True
+                }
+            }]
+        }, 'allowPrivilegeEscalation'),
+        # capabilities.add on the main container.
+        ({
+            'containers': [{
+                'name': 'ray',
+                'securityContext': {
+                    'capabilities': {
+                        'add': ['SYS_ADMIN']
+                    }
+                }
+            }]
+        }, 'capabilities'),
+        # runAsUser: 0 on the container securityContext.
+        ({
+            'containers': [{
+                'name': 'ray',
+                'securityContext': {
+                    'runAsUser': 0
+                }
+            }]
+        }, 'runAsUser'),
+        # runAsUser: 0 on the pod-level securityContext.
+        ({
+            'securityContext': {
+                'runAsUser': 0
+            }
+        }, 'runAsUser'),
+        # --- Sink B via pod_config: borrow a ServiceAccount identity. ---
+        # serviceAccountName attaches an arbitrary account (e.g. the API
+        # server's own skypilot-api-sa) to the pod.
+        ({
+            'serviceAccountName': 'skypilot-api-sa'
+        }, 'serviceAccountName'),
+        # serviceAccount is the deprecated alias of serviceAccountName.
+        ({
+            'serviceAccount': 'skypilot-api-sa'
+        }, 'serviceAccount'),
+        # Re-mounting the token for whatever account the pod runs as.
+        ({
+            'automountServiceAccountToken': True
+        }, 'automountServiceAccountToken'),
+        # Projecting a serviceAccountToken into a volume.
+        ({
+            'volumes': [{
+                'name': 'tok',
+                'projected': {
+                    'sources': [{
+                        'serviceAccountToken': {
+                            'path': 'token'
+                        }
+                    }]
+                }
+            }]
+        }, 'serviceAccountToken'),
+    ])
+def test_task_pod_config_rejects_privilege_escalation(spec_extra, expect_field):
+    """A hostile task pod_config override must raise, not silently merge.
+
+    Revert-check: on unfixed master these fields pass through
+    resolve_effective_pod_config untouched (no raise), so every parametrized
+    case fails. Once the reject-at-chokepoint fix lands, they all pass.
+    """
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get:
+        mock_get.return_value = {}  # empty server-global config
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match=expect_field):
+            utils.resolve_effective_pod_config(_attack_override(spec_extra))
+
+
+def test_task_pod_config_allows_benign_override():
+    """A benign per-task override (tolerations/resources) must still pass.
+
+    Guards against the validator being over-broad and breaking the legitimate,
+    documented pod_config feature.
+    """
+    benign = _attack_override({
+        'tolerations': [{
+            'key': 'nvidia.com/gpu',
+            'operator': 'Exists'
+        }],
+        'containers': [{
+            'name': 'ray',
+            'resources': {
+                'requests': {
+                    'nvidia.com/gpu': '1'
+                }
+            }
+        }],
+    })
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get:
+        mock_get.return_value = {}
+        merged = utils.resolve_effective_pod_config(benign)
+        # The benign fields survive into the merged config unchanged.
+        assert merged['spec']['tolerations'][0]['key'] == 'nvidia.com/gpu'
+        assert merged['spec']['containers'][0]['resources']['requests'][
+            'nvidia.com/gpu'] == '1'
+
+
+def test_server_global_pod_config_with_dangerous_fields_is_allowed():
+    """The trusted server-global pod_config is NOT subject to the check.
+
+    SkyPilot admins legitimately set privileged / hostPath / nodeName in the
+    server-global kubernetes.pod_config (FUSE daemonset, volumes feature,
+    node pinning). The reject must apply only to the untrusted task override,
+    so a global config carrying these fields with an EMPTY override passes.
+    The server-only read returns the same config: nothing was layered on top.
+    """
+    dangerous = {
+        'spec': {
+            'nodeName': 'admin-pinned-node',
+            'volumes': [{
+                'name': 'host',
+                'hostPath': {
+                    'path': '/var/lib'
+                }
+            }],
+            'containers': [{
+                'name': 'ray',
+                'securityContext': {
+                    'privileged': True
+                }
+            }],
+        }
+    }
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get, \
+         patch('sky.skypilot_config.get_server_region_config') as mock_server:
+        mock_get.return_value = dangerous
+        mock_server.return_value = dangerous
+        # Empty task override → nothing untrusted to reject.
+        merged = utils.resolve_effective_pod_config({})
+        assert merged['spec']['nodeName'] == 'admin-pinned-node'
+        assert merged['spec']['containers'][0]['securityContext'][
+            'privileged'] is True
+
+
+def test_task_pod_config_allows_baseline_capabilities():
+    """IPC_LOCK (RDMA/InfiniBand, see examples/nebius_infiniband) and the
+    PSS-baseline capabilities must still be addable per task."""
+    benign = _attack_override({
+        'containers': [{
+            'name': 'ray',
+            'securityContext': {
+                'capabilities': {
+                    'add': ['IPC_LOCK', 'AUDIT_WRITE']
+                }
+            }
+        }],
+    })
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get:
+        mock_get.return_value = {}
+        merged = utils.resolve_effective_pod_config(benign)
+        assert merged['spec']['containers'][0]['securityContext'][
+            'capabilities']['add'] == ['IPC_LOCK', 'AUDIT_WRITE']
+
+
+def test_task_pod_config_rejects_dangerous_capability():
+    """A node-reaching capability (e.g. NET_ADMIN) is still rejected."""
+    attack = _attack_override({
+        'containers': [{
+            'name': 'ray',
+            'securityContext': {
+                'capabilities': {
+                    'add': ['IPC_LOCK', 'NET_ADMIN']
+                }
+            }
+        }],
+    })
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get:
+        mock_get.return_value = {}
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='NET_ADMIN'):
+            utils.resolve_effective_pod_config(attack)
+
+
+# ---------------------------------------------------------------------------
+# GHSA-4p22, client-config vector: kubernetes.pod_config is not among the
+# skipped client override keys, so on the API server the requester's client
+# config is merged into the "server-global" pod_config the launch reads.
+# The fix diffs the effective pod_config against the server's own
+# (get_server_region_config) and rejects escalation fields the requester
+# introduced or changed.
+# ---------------------------------------------------------------------------
+
+
+def test_client_config_pod_config_escalation_is_rejected():
+    """An attack payload in the requester's client config must raise.
+
+    Revert-check: on the previous commit the same payload in the client
+    config (override_skypilot_config) merged as-is -- both Sink A and Sink B
+    reopened through this vector.
+    """
+    attack = {
+        'spec': {
+            'hostPID': True,
+            'serviceAccountName': 'skypilot-api-sa',
+        }
+    }
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get, \
+         patch('sky.skypilot_config.get_server_region_config') as mock_server:
+        mock_get.return_value = attack
+        mock_server.return_value = {}
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='hostPID'):
+            utils.resolve_effective_pod_config({})
+
+
+def test_client_config_cannot_swap_server_pinned_fields():
+    """The requester may not change a value the server's config pinned:
+    the violation strings are value-qualified, so a swap still differs."""
+    effective = {
+        'spec': {
+            'serviceAccountName': 'attacker-sa',
+            'nodeName': 'victim-control-plane'
+        }
+    }
+    server = {
+        'spec': {
+            'serviceAccountName': 'admin-pinned-sa',
+            'nodeName': 'admin-pinned-node'
+        }
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='serviceAccountName'):
+        utils.check_client_pod_config_no_escalation(effective, server)
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError, match='nodeName'):
+        utils.check_client_pod_config_no_escalation(effective, server)
+
+
+def test_client_config_cannot_swap_hostpath_volume():
+    """A requester may not redefine an admin's hostPath volume name with a
+    different path: volumes patch-merge by name, and the violation string
+    carries the whole hostPath dict, so path '/' under the admin's volume
+    name still differs (GHSA-4p22 review round 2)."""
+    effective = {
+        'spec': {
+            'volumes': [{
+                'name': 'scratch',
+                'hostPath': {
+                    'path': '/'
+                }
+            }]
+        }
+    }
+    server = {
+        'spec': {
+            'volumes': [{
+                'name': 'scratch',
+                'hostPath': {
+                    'path': '/mnt/nvme'
+                }
+            }]
+        }
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError, match='hostPath'):
+        utils.check_client_pod_config_no_escalation(effective, server)
+
+
+def test_client_config_cannot_swap_projected_token_volume():
+    """Same shape for a projected serviceAccountToken volume: redefining an
+    admin's volume name with a different projection must be refused."""
+    effective = {
+        'spec': {
+            'volumes': [{
+                'name': 'tok',
+                'projected': {
+                    'sources': [{
+                        'serviceAccountToken': {
+                            'path': 'token',
+                            'audience': 'attacker'
+                        }
+                    }]
+                }
+            }]
+        }
+    }
+    server = {
+        'spec': {
+            'volumes': [{
+                'name': 'tok',
+                'projected': {
+                    'sources': [{
+                        'serviceAccountToken': {
+                            'path': 'token',
+                            'audience': 'vault'
+                        }
+                    }]
+                }
+            }]
+        }
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='serviceAccountToken'):
+        utils.check_client_pod_config_no_escalation(effective, server)
+
+
+def test_client_config_matching_server_fields_is_allowed():
+    """A field the server's own config already sets, with the same value,
+    is not an escalation by the requester."""
+    same = {'spec': {'serviceAccountName': 'admin-pinned-sa', 'hostPID': True}}
+    # Must not raise.
+    utils.check_client_pod_config_no_escalation(same, same)
+
+
+def test_check_request_pod_config_no_escalation_reads_both_layers():
+    """The submit-time helper resolves the effective and server-only
+    pod_config and enforces the same diff."""
+    attack = {'spec': {'hostNetwork': True}}
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get, \
+         patch('sky.skypilot_config.get_server_region_config') as mock_server:
+        mock_get.return_value = attack
+        mock_server.return_value = {}
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='hostNetwork'):
+            utils.check_request_pod_config_no_escalation('ctx')
+
+
+# ---------------------------------------------------------------------------
+# kubernetes.allow_task_escalations: the admin's opt-in that permits specific
+# escalation shapes in task-supplied pod_config. Server-config only (a task
+# override or client config can never widen it); every shape defaults to
+# off; every field outside the named shapes stays rejected.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def allowlist_server_config(tmp_path, monkeypatch):
+    """Loads `config` as the process's own (server-side) config for a test.
+
+    Same pattern as test_remote_identity_none's server_config: the file
+    becomes the real loaded config, so get_server_region_config (which falls
+    back to the loaded config off-request) sees it.
+    """
+
+    def load(config):
+        path = tmp_path / 'config.yaml'
+        path.write_text(yaml.safe_dump(config))
+        monkeypatch.delenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG,
+                           raising=False)
+        monkeypatch.setattr(skypilot_config, '_GLOBAL_CONFIG_PATH', str(path))
+        monkeypatch.setattr(skypilot_config, '_PROJECT_CONFIG_PATH',
+                            str(tmp_path / 'nonexistent.yaml'))
+        monkeypatch.setattr(skypilot_config, '_global_config_context',
+                            skypilot_config.ConfigContext())
+        skypilot_config.reload_config()
+
+    yield load
+    monkeypatch.undo()
+    skypilot_config.reload_config()
+
+
+_ALL_SHAPES_SPEC = {
+    'containers': [{
+        'name': 'ray',
+        'securityContext': {
+            'runAsUser': 0,
+            'privileged': True,
+            'capabilities': {
+                'add': ['SYS_PTRACE', 'SYS_ADMIN', 'IPC_LOCK']
+            },
+        },
+    }],
+    'volumes': [
+        {
+            'name': 'nccl-topo',
+            'hostPath': {
+                'path': '/etc/nccl/topo.xml'
+            }
+        },
+        {
+            'name': 's3x',
+            'hostPath': {
+                'path': '/mnt/data'
+            }
+        },
+        {
+            'name': 'wif',
+            'projected': {
+                'sources': [{
+                    'serviceAccountToken': {
+                        'path': 'token',
+                        'audience': 'iam.googleapis.com/pool/provider',
+                    }
+                }]
+            }
+        },
+    ],
+}
+
+_FULL_ALLOWLIST = utils.TaskEscalationAllowlist(
+    run_as_user_zero=True,
+    privileged=True,
+    host_path_prefixes=('/etc/nccl',),
+    writable_host_path_prefixes=('/mnt/data',),
+    capabilities=frozenset({'SYS_PTRACE', 'SYS_ADMIN'}),
+    service_account_token_audiences=('iam.googleapis.com/pool/provider',))
+
+
+def test_allowlist_parsing():
+    """from_config: defaults, normalization, and invalid values."""
+    assert utils.TaskEscalationAllowlist.from_config(None) == (
+        utils.TaskEscalationAllowlist())
+    assert utils.TaskEscalationAllowlist.from_config(
+        {}) == (utils.TaskEscalationAllowlist())
+    parsed = utils.TaskEscalationAllowlist.from_config({
+        'run_as_user_zero': True,
+        'capabilities': ['sys_ptrace'],
+        'host_path_prefixes': ['/etc/nccl'],
+    })
+    assert parsed.run_as_user_zero is True
+    assert parsed.capabilities == frozenset({'SYS_PTRACE'})
+    with pytest.raises(ValueError, match='Invalid'):
+        utils.TaskEscalationAllowlist.from_config('bogus')
+
+
+def test_allowlist_parsing_drops_empty_strings():
+    """Empty/blank entries are dropped, not honored: an empty audience would
+    match a projection whose audience Kubernetes defaults to the API
+    server's, and an empty prefix matches nothing anyway."""
+    parsed = utils.TaskEscalationAllowlist.from_config({
+        'service_account_token_audiences': ['', '  ', 'iam.example'],
+        'host_path_prefixes': ['', '/etc/nccl'],
+        'capabilities': ['', 'SYS_PTRACE'],
+    })
+    assert parsed.service_account_token_audiences == ('iam.example',)
+    assert parsed.host_path_prefixes == ('/etc/nccl',)
+    assert parsed.capabilities == frozenset({'SYS_PTRACE'})
+    # An audience-less projection stays rejected even with junk in the list.
+    no_audience = {
+        'spec': {
+            'volumes': [{
+                'name': 'w',
+                'projected': {
+                    'sources': [{
+                        'serviceAccountToken': {
+                            'path': 'token'
+                        }
+                    }]
+                }
+            }]
+        }
+    }
+    assert utils.task_pod_config_escalation_violations(no_audience, parsed)
+
+
+def test_allowlist_permits_the_admin_named_shapes():
+    """Every shape the admin names is exempt; the whole workload-shaped
+    spec passes with the allowlist and is fully rejected without it."""
+    pod_config = {'spec': _ALL_SHAPES_SPEC}
+    assert utils.task_pod_config_escalation_violations(pod_config)
+    assert utils.task_pod_config_escalation_violations(pod_config,
+                                                       _FULL_ALLOWLIST) == []
+    # The task-level check raises without the allowlist, passes with it.
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='allow_task_escalations'):
+        utils.check_task_pod_config_no_escalation(pod_config)
+    utils.check_task_pod_config_no_escalation(pod_config, _FULL_ALLOWLIST)
+
+
+def test_allowlist_host_path_prefixes_match_on_boundaries():
+    """Prefix matching covers children of the prefix, not sibling paths."""
+    allowlist = utils.TaskEscalationAllowlist(host_path_prefixes=('/etc/nccl',))
+    assert utils.task_pod_config_escalation_violations(
+        {
+            'spec': {
+                'volumes': [{
+                    'name': 'v',
+                    'hostPath': {
+                        'path': '/etc/nccl/topo.xml'
+                    }
+                }]
+            }
+        }, allowlist) == []
+    assert utils.task_pod_config_escalation_violations(
+        {
+            'spec': {
+                'volumes': [{
+                    'name': 'v',
+                    'hostPath': {
+                        'path': '/etc/nccl'
+                    }
+                }]
+            }
+        }, allowlist) == []
+    for path in ('/etc/nccl2', '/', 'etc/nccl/relative', '/etc', '/etc/nccl/..',
+                 '/etc/nccl/../../etc'):
+        assert utils.task_pod_config_escalation_violations(
+            {'spec': {
+                'volumes': [{
+                    'name': 'v',
+                    'hostPath': {
+                        'path': path
+                    }
+                }]
+            }}, allowlist), path
+
+
+def test_allowlist_capabilities_are_case_insensitive():
+    allowlist = utils.TaskEscalationAllowlist(
+        capabilities=frozenset({'SYS_PTRACE'}))
+    assert utils.task_pod_config_escalation_violations(
+        {
+            'spec': {
+                'containers': [{
+                    'name': 'c',
+                    'securityContext': {
+                        'capabilities': {
+                            'add': ['sys_ptrace']
+                        }
+                    }
+                }]
+            }
+        }, allowlist) == []
+    assert utils.task_pod_config_escalation_violations(
+        {
+            'spec': {
+                'containers': [{
+                    'name': 'c',
+                    'securityContext': {
+                        'capabilities': {
+                            'add': ['NET_ADMIN']
+                        }
+                    }
+                }]
+            }
+        }, allowlist)
+
+
+def test_allowlist_projected_tokens_need_an_approved_audience():
+    """An audience-scoped projected token for an admin-approved audience is
+    exempt; one without an audience (targets the Kubernetes API) or with an
+    unapproved audience stays rejected."""
+    allowlist = utils.TaskEscalationAllowlist(
+        service_account_token_audiences=('iam.googleapis.com/pool/provider',))
+    approved = {
+        'spec': {
+            'volumes': [{
+                'name': 'w',
+                'projected': {
+                    'sources': [{
+                        'serviceAccountToken': {
+                            'path': 'token',
+                            'audience': 'iam.googleapis.com/pool/provider',
+                        }
+                    }]
+                }
+            }]
+        }
+    }
+    assert utils.task_pod_config_escalation_violations(approved,
+                                                       allowlist) == []
+    no_audience = {
+        'spec': {
+            'volumes': [{
+                'name': 'w',
+                'projected': {
+                    'sources': [{
+                        'serviceAccountToken': {
+                            'path': 'token'
+                        }
+                    }]
+                }
+            }]
+        }
+    }
+    assert utils.task_pod_config_escalation_violations(no_audience, allowlist)
+    other_audience = {
+        'spec': {
+            'volumes': [{
+                'name': 'w',
+                'projected': {
+                    'sources': [{
+                        'serviceAccountToken': {
+                            'path': 'token',
+                            'audience': 'kubernetes.default.svc',
+                        }
+                    }]
+                }
+            }]
+        }
+    }
+    assert utils.task_pod_config_escalation_violations(other_audience,
+                                                       allowlist)
+
+
+def test_allowlist_does_not_open_any_other_field():
+    """Fail-closed: with every allowlist shape on, the fields outside them
+    stay rejected."""
+    for spec in ({
+            'nodeName': 'control-plane',
+    }, {
+            'hostPID': True,
+    }, {
+            'hostNetwork': True,
+    }, {
+            'serviceAccountName': 'skypilot-api-sa',
+    }, {
+            'automountServiceAccountToken': True,
+    }, {
+            'containers': [{
+                'name': 'c',
+                'securityContext': {
+                    'capabilities': {
+                        'add': ['NET_ADMIN']
+                    }
+                }
+            }],
+    }):
+        assert utils.task_pod_config_escalation_violations(
+            {'spec': spec}, _FULL_ALLOWLIST), spec
+
+
+def test_allowlist_applies_to_the_client_config_layer():
+    """The client-config diff uses the same allowlist: a requester-layered
+    runAsUser: 0 passes when the admin opted in, is refused without it."""
+    effective = {
+        'spec': {
+            'containers': [{
+                'name': 'c',
+                'securityContext': {
+                    'runAsUser': 0
+                }
+            }]
+        }
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='runAsUser'):
+        utils.check_client_pod_config_no_escalation(effective, {})
+    utils.check_client_pod_config_no_escalation(
+        effective, {}, utils.TaskEscalationAllowlist(run_as_user_zero=True))
+
+
+def test_task_escalation_allowlist_reads_server_config_only(
+        allowlist_server_config):
+    """get_task_escalation_allowlist reads the API server's own config, and
+    a client config that carries the key cannot widen it (the key is
+    client-stripped). Per-context values resolve through the real reader."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': {
+                        'run_as_user_zero': True
+                    }
+                },
+            },
+        },
+    })
+    allowlist = utils.get_task_escalation_allowlist('kubernetes', 'ctx-a')
+    assert allowlist.run_as_user_zero is True
+    assert allowlist.privileged is False
+    client = {
+        'kubernetes': {
+            'allow_task_escalations': {
+                'privileged': True
+            },
+        },
+    }
+    with skypilot_config.override_skypilot_config(client, from_loopback=False):
+        # The client's key never reaches the server-only read.
+        allowlist = utils.get_task_escalation_allowlist('kubernetes', 'ctx-a')
+        assert allowlist.privileged is False
+    # Another context: no allowlist configured there.
+    assert utils.get_task_escalation_allowlist(
+        'kubernetes', 'ctx-b') == utils.TaskEscalationAllowlist()
+    # SSH node pools keep the default.
+    assert utils.get_task_escalation_allowlist(
+        'ssh', None) == utils.TaskEscalationAllowlist()
+
+
+def test_allowlist_read_only_prefix_requires_read_only_mounts():
+    """A volume under a read-only prefix must be mounted readOnly: a
+    read-write mount would let a task plant a symlink under the prefix for
+    the next task. writable_host_path_prefixes opts specific prefixes into
+    read-write mounts."""
+    read_only = utils.TaskEscalationAllowlist(host_path_prefixes=('/etc/nccl',))
+    volume = {'name': 'nccl', 'hostPath': {'path': '/etc/nccl/topo.xml'}}
+    # A mount that explicitly sets readOnly: false is refused at the layer.
+    # One that merely OMITS readOnly is not decided here: the rendered
+    # template may supply readOnly: true (merge_k8s_configs preserves
+    # fields a patch omits), so the rendered check in
+    # combine_pod_config_fields decides it — see the rendered tests below.
+    read_write_mount = {
+        'spec': {
+            'volumes': [volume],
+            'containers': [{
+                'name': 'c',
+                'volumeMounts': [{
+                    'name': 'nccl',
+                    'mountPath': '/nccl',
+                    'readOnly': False
+                }]
+            }],
+        }
+    }
+    assert utils.task_pod_config_escalation_violations(read_write_mount,
+                                                       read_only)
+    read_only_mount = {
+        'spec': {
+            'volumes': [volume],
+            'containers': [{
+                'name': 'c',
+                'volumeMounts': [{
+                    'name': 'nccl',
+                    'mountPath': '/nccl',
+                    'readOnly': True
+                }]
+            }],
+        }
+    }
+    assert utils.task_pod_config_escalation_violations(read_only_mount,
+                                                       read_only) == []
+    # An unmounted volume exposes nothing.
+    assert utils.task_pod_config_escalation_violations(
+        {'spec': {
+            'volumes': [volume]
+        }}, read_only) == []
+    writable = utils.TaskEscalationAllowlist(
+        host_path_prefixes=('/etc/nccl',),
+        writable_host_path_prefixes=('/etc/nccl',))
+    assert utils.task_pod_config_escalation_violations(read_write_mount,
+                                                       writable) == []
+
+
+def test_allowlist_privileged_covers_allow_privilege_escalation():
+    """Kubernetes treats allowPrivilegeEscalation as always true for a
+    privileged container, so the privileged opt-in covers it; specs that set
+    the two together are not half-refused."""
+    allowlist = utils.TaskEscalationAllowlist(privileged=True)
+    spec = {
+        'spec': {
+            'containers': [{
+                'name': 'c',
+                'securityContext': {
+                    'privileged': True,
+                    'allowPrivilegeEscalation': True
+                }
+            }],
+        }
+    }
+    assert utils.task_pod_config_escalation_violations(spec, allowlist) == []
+    # Without the opt-in both are still reported.
+    both = utils.task_pod_config_escalation_violations(spec)
+    assert any('privileged' in v for v in both)
+    assert any('allowPrivilegeEscalation' in v for v in both)
+
+
+def test_resolve_effective_pod_config_with_allowlist(allowlist_server_config):
+    """End to end: with the admin's allowlist in the server config, a task
+    override using the allowed shapes launches instead of refusing."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': {
+                        'run_as_user_zero': True,
+                        'capabilities': ['SYS_PTRACE'],
+                    },
+                },
+            },
+        },
+    })
+    task = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'containers': [{
+                        'name': 'c',
+                        'securityContext': {
+                            'runAsUser': 0,
+                            'capabilities': {
+                                'add': ['SYS_PTRACE']
+                            },
+                        },
+                    }],
+                },
+            },
+        },
+    }
+    merged = utils.resolve_effective_pod_config(task, context='ctx-a')
+    assert merged['spec']['containers'][0]['securityContext']['runAsUser'] == 0
+    # A field outside the allowlist still refuses.
+    bad = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'volumes': [{
+                        'name': 'v',
+                        'hostPath': {
+                            'path': '/'
+                        }
+                    }],
+                },
+            },
+        },
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError, match='hostPath'):
+        utils.resolve_effective_pod_config(bad, context='ctx-a')
+
+
+# ---------------------------------------------------------------------------
+# GHSA-4p22 Sink B (remote_identity): a task-supplied
+# kubernetes.remote_identity must not name an arbitrary ServiceAccount (e.g.
+# the API server's own skypilot-api-sa) and run the pod under that identity.
+# Only an admin may pin a fixed account, in the trusted server-global config.
+# Checked by Kubernetes._refuse_task_fixed_service_account, called at both
+# submit time and launch time.
+# ---------------------------------------------------------------------------
+
+
+def _patch_identity(monkeypatch, *, effective, server):
+    """Patch the two inputs _refuse_task_fixed_service_account reads.
+
+    Patches the names as bound inside sky.clouds.kubernetes, so the exact
+    references the code uses are replaced. `effective` is the remote_identity
+    the untrusted layer resolves to; `server` is the trusted server/workspace
+    value. The trust decision is server-vs-effective, independent of the
+    caller's role (so it holds even where user management is off).
+    """
+    monkeypatch.setattr(kubernetes_cloud.skypilot_config,
+                        'get_effective_workspace_region_config',
+                        lambda **kwargs: effective)
+    monkeypatch.setattr(kubernetes_cloud.Kubernetes, '_server_remote_identity',
+                        classmethod(lambda cls, context: server))
+
+
+def test_task_remote_identity_fixed_sa_is_rejected(monkeypatch):
+    """A task override naming a fixed ServiceAccount must raise.
+
+    Revert-check: on unfixed master a fixed name falls through the `else`
+    branch of make_deploy_resources_variables ("operator-supplied account")
+    with no owner check, so it is accepted.
+    """
+    _patch_identity(monkeypatch,
+                    effective='skypilot-api-sa',
+                    server='SERVICE_ACCOUNT')
+    with pytest.raises(exceptions.InvalidCloudConfigs, match='skypilot-api-sa'):
+        kubernetes_cloud.Kubernetes._refuse_task_fixed_service_account(
+            'ctx', {'kubernetes': {
+                'remote_identity': 'skypilot-api-sa'
+            }})
+
+
+@pytest.mark.parametrize(
+    'enum_value', ['SERVICE_ACCOUNT', 'NONE', 'LOCAL_CREDENTIALS', 'NO_UPLOAD'])
+def test_task_remote_identity_enum_is_allowed(monkeypatch, enum_value):
+    """The safe enum identities may still be chosen per task (no regression)."""
+    _patch_identity(monkeypatch, effective=enum_value, server='SERVICE_ACCOUNT')
+    # Must not raise.
+    kubernetes_cloud.Kubernetes._refuse_task_fixed_service_account(
+        'ctx', {'kubernetes': {
+            'remote_identity': enum_value
+        }})
+
+
+def test_override_cannot_swap_server_pinned_sa(monkeypatch):
+    """An override may not change the account the server config pinned."""
+    _patch_identity(monkeypatch,
+                    effective='attacker-sa',
+                    server='admin-pinned-sa')
+    with pytest.raises(exceptions.InvalidCloudConfigs, match='attacker-sa'):
+        kubernetes_cloud.Kubernetes._refuse_task_fixed_service_account(
+            'ctx', {'kubernetes': {
+                'remote_identity': 'attacker-sa'
+            }})
+
+
+def test_server_pinned_fixed_sa_is_allowed(monkeypatch):
+    """The documented minimum-permissions hardening must keep working: when the
+    admin pins `remote_identity: <sa>` in the API server's OWN config, a launch
+    against it is not refused (no untrusted layer introduced the fixed name)."""
+    _patch_identity(monkeypatch,
+                    effective='skypilot-api-sa',
+                    server='skypilot-api-sa')
+    # Must not raise: server and effective agree, so no override introduced it.
+    kubernetes_cloud.Kubernetes._refuse_task_fixed_service_account('ctx', {})
+
+
+# ---------------------------------------------------------------------------
+# GHSA-4p22, enable_docker: `kubernetes.enable_docker: true` (ALL) adds a
+# privileged DinD sidecar (node-root equivalent through the docker socket).
+# Only the server's own config may enable it; BUILD (rootless BuildKit,
+# unprivileged) stays available to every task.
+# ---------------------------------------------------------------------------
+
+
+def _patch_docker(monkeypatch, *, effective, server):
+    """Patch the two config reads _refuse_untrusted_enable_docker does."""
+    monkeypatch.setattr(kubernetes_cloud.skypilot_config,
+                        'get_effective_region_config',
+                        lambda **kwargs: effective)
+    monkeypatch.setattr(kubernetes_cloud.skypilot_config,
+                        'get_server_region_config', lambda **kwargs: server)
+
+
+def test_task_enable_docker_all_is_rejected(monkeypatch):
+    """A task turning on privileged DinD must raise.
+
+    Revert-check: on unfixed master `enable_docker: true` in a task renders
+    the privileged dind sidecar with no owner check.
+    """
+    _patch_docker(monkeypatch, effective=True, server=None)
+    with pytest.raises(exceptions.InvalidCloudConfigs, match='enable_docker'):
+        kubernetes_cloud.Kubernetes._refuse_untrusted_enable_docker(
+            'ctx', {'kubernetes': {
+                'enable_docker': True
+            }})
+
+
+def test_task_enable_docker_cannot_upgrade_build_to_all(monkeypatch):
+    """A task may not widen a server-pinned BUILD into privileged ALL."""
+    _patch_docker(monkeypatch, effective='ALL', server='BUILD')
+    with pytest.raises(exceptions.InvalidCloudConfigs, match='privileged'):
+        kubernetes_cloud.Kubernetes._refuse_untrusted_enable_docker(
+            'ctx', {'kubernetes': {
+                'enable_docker': 'ALL'
+            }})
+
+
+@pytest.mark.parametrize('value', [False, None, 'BUILD', {'mode': 'BUILD'}])
+def test_task_enable_docker_non_all_is_allowed(monkeypatch, value):
+    """BUILD (rootless BuildKit) and disabled stay settable per task."""
+    _patch_docker(monkeypatch, effective=value, server=None)
+    # Must not raise.
+    kubernetes_cloud.Kubernetes._refuse_untrusted_enable_docker(
+        'ctx', {'kubernetes': {
+            'enable_docker': value
+        }})
+
+
+def test_server_enabled_docker_all_is_allowed(monkeypatch):
+    """An admin opting a context into privileged DinD keeps it working for
+    every task there."""
+    _patch_docker(monkeypatch, effective=True, server=True)
+    # Must not raise.
+    kubernetes_cloud.Kubernetes._refuse_untrusted_enable_docker('ctx', {})
+
+
+def test_invalid_enable_docker_value_is_left_to_the_launch(monkeypatch):
+    """An unparseable value is reported by the schema/launch, not here."""
+    _patch_docker(monkeypatch, effective='bogus', server=None)
+    # Must not raise.
+    kubernetes_cloud.Kubernetes._refuse_untrusted_enable_docker(
+        'ctx', {'kubernetes': {
+            'enable_docker': 'bogus'
+        }})
+
+
 def _install_fake_kubectl(bin_dir) -> None:
     """Puts a `kubectl` on PATH that prints each argument on its own line."""
     fake = bin_dir / 'kubectl'
@@ -7541,3 +8663,398 @@ def test_get_kubeconfig_text_for_context_kubectl_missing(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError, match='Failed to get kubeconfig text'):
         utils._get_kubeconfig_text_for_context('ctx')
+
+
+def _rendered_cluster_yaml(mount_read_only):
+    """A minimal rendered pod template whose ray-node container mounts the
+    `nccl` volume (read-only or not, per the argument)."""
+    return {
+        'available_node_types': {
+            'ray_head_default': {
+                'node_config': {
+                    'apiVersion': 'v1',
+                    'kind': 'Pod',
+                    'spec': {
+                        'containers': [{
+                            'name': 'ray-node',
+                            'image': 'test-image',
+                            'volumeMounts': [{
+                                'name': 'nccl',
+                                'mountPath': '/nccl',
+                                'readOnly': mount_read_only,
+                            }],
+                        }],
+                    },
+                },
+            },
+        },
+    }
+
+
+def test_rendered_read_only_mount_inherits_from_the_template(
+        allowlist_server_config):
+    """A patch mount that omits readOnly inherits it from the rendered
+    template (merge_k8s_configs preserves omitted fields): a server patch
+    adjusting a template mount without restating readOnly, plus a task
+    pointing the volume at another read-only-prefix path, renders
+    read-only and must NOT be refused."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            # The server patch adjusts the mount without restating readOnly.
+            'pod_config': {
+                'spec': {
+                    'containers': [{
+                        'name': 'ray-node',
+                        'volumeMounts': [{
+                            'name': 'nccl',
+                            'mountPath': '/nccl',
+                            'subPath': 'topo',
+                        }]
+                    }]
+                }
+            },
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': {
+                        'host_path_prefixes': ['/etc/nccl']
+                    }
+                },
+            },
+        },
+    })
+    override = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'volumes': [{
+                        'name': 'nccl',
+                        'hostPath': {
+                            'path': '/etc/nccl/topo.xml'
+                        }
+                    }]
+                }
+            }
+        }
+    }
+    # The template supplies readOnly: true on the mount.
+    combined = utils.combine_pod_config_fields(_rendered_cluster_yaml(True),
+                                               override,
+                                               context='ctx-a')
+    merged_spec = combined['available_node_types']['ray_head_default'][
+        'node_config']['spec']
+    assert merged_spec['volumes'][0]['name'] == 'nccl'
+    assert merged_spec['containers'][0]['volumeMounts'][0]['readOnly'] is True
+
+
+def test_rendered_read_write_mount_of_read_only_prefix_refused(
+        allowlist_server_config):
+    """A volume under a read-only prefix whose rendered mount is
+    read-write is refused at render time — the layer checks alone cannot
+    see the merged outcome."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': {
+                        'host_path_prefixes': ['/etc/nccl']
+                    }
+                },
+            },
+        },
+    })
+    override = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'volumes': [{
+                        'name': 'nccl',
+                        'hostPath': {
+                            'path': '/etc/nccl/topo.xml'
+                        }
+                    }],
+                    'containers': [{
+                        'name': 'ray-node',
+                        'volumeMounts': [{
+                            'name': 'nccl',
+                            'mountPath': '/nccl'
+                        }]
+                    }],
+                }
+            }
+        }
+    }
+    # The rendered template mounts it read-write (no inheritance).
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='read-write'):
+        utils.combine_pod_config_fields(_rendered_cluster_yaml(False),
+                                        override,
+                                        context='ctx-a')
+
+
+def _controller_launch(tmp_path, monkeypatch, server_config, snapshot):
+    """Loads config the way a jobs controller's launch request does.
+
+    `server_config` is the server's own ~/.sky/config.yaml (None: the file
+    does not exist, as on a dedicated controller); `snapshot` is the job's
+    shipped submit-time config, loaded through SKYPILOT_CONFIG with
+    IS_SKYPILOT_SERVER set — internal config mode, which both consolidated
+    and dedicated controllers run their launches in.
+    """
+    server_path = tmp_path / 'server-config.yaml'
+    if server_config is not None:
+        server_path.write_text(yaml.safe_dump(server_config))
+    snapshot_path = tmp_path / 'job.config_yaml'
+    snapshot_path.write_text(yaml.safe_dump(snapshot))
+    monkeypatch.setattr(skypilot_config, '_GLOBAL_CONFIG_PATH',
+                        str(server_path))
+    monkeypatch.setattr(skypilot_config, '_PROJECT_CONFIG_PATH',
+                        str(tmp_path / 'nonexistent.yaml'))
+    monkeypatch.setattr(skypilot_config, '_global_config_context',
+                        skypilot_config.ConfigContext())
+    monkeypatch.setattr(skypilot_config, '_server_config_cache', None)
+    monkeypatch.setenv(constants.ENV_VAR_IS_SKYPILOT_SERVER, '1')
+    monkeypatch.setenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG,
+                       str(snapshot_path))
+    skypilot_config.reload_config()
+    return utils.get_task_escalation_allowlist('kubernetes', 'ctx-a')
+
+
+def _with_allowlist(**shapes):
+    return {
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': shapes
+                }
+            },
+        }
+    }
+
+
+_WITHOUT_ALLOWLIST = {'kubernetes': {'allowed_contexts': ['ctx-a']}}
+
+
+@pytest.mark.parametrize(
+    'case,server_config,snapshot,expected',
+    [
+        # Consolidated controller, job submitted BEFORE the opt-in, admin has
+        # since opted in: the retry must see the live opt-in.
+        ('consolidated_opt_in_after_submit',
+         _with_allowlist(run_as_user_zero=True), _WITHOUT_ALLOWLIST, True),
+        # Consolidated controller, job submitted while the opt-in was on,
+        # admin has since REVOKED it: the retry must be refused.
+        ('consolidated_revoked_after_submit', _WITHOUT_ALLOWLIST,
+         _with_allowlist(run_as_user_zero=True), False),
+        # Dedicated controller (no server config file there), job submitted
+        # after the opt-in: the shipped config carries it.
+        ('dedicated_submitted_after_opt_in', None,
+         _with_allowlist(run_as_user_zero=True), True),
+        # Dedicated controller, submitted before the opt-in: needs a
+        # resubmit (documented), since only the shipped config is reachable.
+        ('dedicated_submitted_before_opt_in', None, _WITHOUT_ALLOWLIST, False),
+    ])
+def test_allowlist_on_controller_launches(tmp_path, monkeypatch, case,
+                                          server_config, snapshot, expected):
+    """Revert-checks: with the plain server-only read (get_server_region_
+    config) the consolidated rows invert; with a config-MODE check the
+    consolidated rows invert too (consolidated controllers also launch in
+    internal mode). Only the config-SOURCE decision gets all four right."""
+    del case
+    try:
+        allowlist = _controller_launch(tmp_path, monkeypatch, server_config,
+                                       snapshot)
+        assert allowlist.run_as_user_zero is expected
+    finally:
+        monkeypatch.undo()
+        skypilot_config.reload_config()
+
+
+def test_rendered_check_refuses_admin_volume_name_reuse(
+        allowlist_server_config):
+    """A task reusing the NAME of an admin volume that is mounted read-write,
+    repointed at a read-only prefix, must not inherit the admin volume's
+    trust: the rendered pod would mount /etc/nccl read-write."""
+    admin_volume = {'name': 'data', 'emptyDir': {}}
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'pod_config': {
+                'spec': {
+                    'volumes': [admin_volume],
+                    'containers': [{
+                        'name': 'ray-node',
+                        'volumeMounts': [{
+                            'name': 'data',
+                            'mountPath': '/data'
+                        }]
+                    }],
+                }
+            },
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': {
+                        'host_path_prefixes': ['/etc/nccl']
+                    }
+                }
+            },
+        },
+    })
+    override = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'volumes': [{
+                        'name': 'data',
+                        'emptyDir': None,
+                        'hostPath': {
+                            'path': '/etc/nccl'
+                        }
+                    }]
+                }
+            }
+        }
+    }
+    base = {
+        'available_node_types': {
+            'ray_head_default': {
+                'node_config': {
+                    'apiVersion': 'v1',
+                    'kind': 'Pod',
+                    'spec': {
+                        'containers': [{
+                            'name': 'ray-node',
+                            'image': 'test-image'
+                        }]
+                    },
+                }
+            }
+        }
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='read-write'):
+        utils.combine_pod_config_fields(base, override, context='ctx-a')
+    # The admin's own, unchanged volume still renders fine.
+    utils.combine_pod_config_fields(base, {}, context='ctx-a')
+
+
+_CROSS_LAYER_ALLOW = utils.TaskEscalationAllowlist(
+    host_path_prefixes=frozenset({'/etc/nccl'}))
+
+
+def _nccl_volume(name='nccl', path='/etc/nccl'):
+    return {'name': name, 'hostPath': {'path': path}}
+
+
+def _mount(name='nccl', **extra):
+    return {'name': name, 'mountPath': '/nccl', **extra}
+
+
+def _spec(volumes=(), mounts=()):
+    return {
+        'spec': {
+            'containers': [{
+                'name': 'ray-node',
+                'volumeMounts': list(mounts)
+            }],
+            'volumes': list(volumes)
+        }
+    }
+
+
+def test_cross_layer_read_write_mount_is_refused():
+    """The volume from one untrusted layer (client config) and its mount
+    from another (task): neither layer alone has both, merged they mount a
+    read-only prefix read-write."""
+    merged = _spec([_nccl_volume()], [_mount()])
+    assert utils.cross_layer_read_write_mount_violations(
+        {}, merged, _CROSS_LAYER_ALLOW) == [
+            'pod_config.spec.volumes[nccl].hostPath (read-write mount of a '
+            'read-only prefix)'
+        ]
+    merged = _spec([_nccl_volume()], [_mount(readOnly=False)])
+    assert utils.cross_layer_read_write_mount_violations({}, merged,
+                                                         _CROSS_LAYER_ALLOW)
+
+
+def test_cross_layer_read_only_and_admin_shapes_pass():
+    # Mounted read-only: fine.
+    assert not utils.cross_layer_read_write_mount_violations(
+        {}, _spec([_nccl_volume()],
+                  [_mount(readOnly=True)]), _CROSS_LAYER_ALLOW)
+    # The admin's own volume (same name and hostPath in the server config).
+    server = _spec([_nccl_volume()], [])
+    assert not utils.cross_layer_read_write_mount_violations(
+        server, _spec([_nccl_volume()], [_mount()]), _CROSS_LAYER_ALLOW)
+    # The admin's own mount, verbatim (e.g. a subPath patch relying on the
+    # template's readOnly), on a volume a task repointed: left to the
+    # rendered check, which sees the template's readOnly.
+    server = _spec([], [_mount(subPath='lib')])
+    assert not utils.cross_layer_read_write_mount_violations(
+        server, _spec([_nccl_volume()], [_mount(subPath='lib')]),
+        _CROSS_LAYER_ALLOW)
+    # A writable prefix.
+    writable = utils.TaskEscalationAllowlist(
+        host_path_prefixes=frozenset({'/etc/nccl'}),
+        writable_host_path_prefixes=frozenset({'/etc/nccl'}))
+    assert not utils.cross_layer_read_write_mount_violations(
+        {}, _spec([_nccl_volume()], [_mount()]), writable)
+    # No read-only prefixes configured: nothing to check.
+    assert not utils.cross_layer_read_write_mount_violations(
+        {}, _spec([_nccl_volume()],
+                  [_mount()]), utils.TaskEscalationAllowlist())
+
+
+def test_cross_layer_admin_volume_name_with_other_path_is_untrusted():
+    server = _spec([_nccl_volume(path='/opt/data')], [])
+    merged = _spec([_nccl_volume(path='/etc/nccl')], [_mount()])
+    assert utils.cross_layer_read_write_mount_violations(
+        server, merged, _CROSS_LAYER_ALLOW)
+
+
+def test_submit_check_refuses_client_volume_with_task_mount(
+        allowlist_server_config):
+    """End to end on the API server: the client config (merged into the
+    request's loaded config) carries the volume, the task override the
+    mount without readOnly."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'allow_task_escalations': {
+                'host_path_prefixes': ['/etc/nccl']
+            },
+        },
+    })
+    client = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'volumes': [_nccl_volume()]
+                }
+            }
+        }
+    }
+    task_override = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'containers': [{
+                        'name': 'ray-node',
+                        'volumeMounts': [_mount()]
+                    }]
+                }
+            }
+        }
+    }
+    with skypilot_config.override_skypilot_config(client):
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='read-write mount of a read-only prefix'):
+            utils.check_task_pod_config_no_cross_layer_rw_mounts(
+                task_override, ['ctx-a'])
+        ro_override = copy.deepcopy(task_override)
+        ro_override['kubernetes']['pod_config']['spec']['containers'][0][
+            'volumeMounts'][0]['readOnly'] = True
+        utils.check_task_pod_config_no_cross_layer_rw_mounts(
+            ro_override, ['ctx-a'])
