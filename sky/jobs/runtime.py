@@ -400,6 +400,22 @@ def observes_recovery() -> bool:
         getattr(r, 'get_recovery_status', None) is not None for r in _runtimes)
 
 
+ParkedLaunchWaiter = typing.Callable[[str], typing.Awaitable[None]]
+
+
+def parked_launch_waiter() -> Optional[ParkedLaunchWaiter]:
+    """Optional provider wait after a launch request is lost.
+
+    Called with the managed cluster name. Return when normal provisioning
+    should reconcile the cluster; cancellation interrupts the wait.
+    """
+    for runtime in _runtimes:
+        wait = getattr(runtime, 'wait_for_parked_launch', None)
+        if wait is not None:
+            return wait
+    return None
+
+
 def _is_runtime_candidate(handle) -> bool:
     """Skip Ray-backed handles before evaluating runtime ownership."""
     if handle is None:

@@ -252,6 +252,55 @@ async def test_wait_for_parked_request_raises_on_persistent_poll_errors(
     executor._cancel_launch_request.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', [asyncio.CancelledError, TimeoutError])
+async def test_restored_wait_cannot_submit_on_cancel_or_read_error(
+        monkeypatch, error):
+    executor = _make_launch_executor()
+    patches = _patch_launch_environment(monkeypatch)
+    executor.parked_launch_waiter = mock.AsyncMock(side_effect=error)
+    with pytest.raises(error):
+        await executor.launch()
+    assert not executor.starting
+    patches.sdk_launch.assert_not_called()
+    patches.set_restarting.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restore_scheduler_wait_before_reserving_launch_slot(monkeypatch):
+    executor = _make_launch_executor()
+    patches = _patch_launch_environment(monkeypatch)
+    executor._await_launch_request = mock.AsyncMock()
+
+    async def wait(cluster_name):
+        assert cluster_name == executor.cluster_name
+        assert not executor.starting
+
+    waiter = mock.AsyncMock(side_effect=wait)
+    executor.parked_launch_waiter = waiter
+    assert await executor.launch() == 123.45
+    waiter.assert_awaited_once()
+    patches.set_restarting.assert_awaited_once_with(1, 0, False)
+    patches.sdk_launch.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_live_launch_keeps_ownership_after_restart(monkeypatch):
+    executor = _make_launch_executor()
+    patches = _patch_launch_environment(monkeypatch)
+    executor._find_live_launch_request.side_effect = [
+        _launch_request('old', 'WAITING')
+    ]
+    executor._wait_for_parked_request = mock.AsyncMock(return_value='old')
+    executor._await_launch_request = mock.AsyncMock()
+    waiter = mock.AsyncMock()
+    executor.parked_launch_waiter = waiter
+    assert await executor.launch() == 123.45
+    waiter.assert_not_awaited()
+    patches.sdk_launch.assert_not_called()
+    executor._start_stream_task.assert_called_once_with('old')
+
+
 def _make_launch_executor(cls=recovery_strategy.StrategyExecutor):
     """Build a minimally-initialized StrategyExecutor for _launch tests."""
     executor = _make_bare_executor(cls)

@@ -37,6 +37,7 @@ from sky.jobs import job_group_networking
 from sky.jobs import log_gc
 from sky.jobs import recovery_strategy
 from sky.jobs import runtime as managed_job_runtime
+from sky.jobs import scheduler
 from sky.jobs import state as managed_job_state
 from sky.jobs import utils as managed_job_utils
 from sky.metrics import utils as metrics_lib
@@ -1314,8 +1315,17 @@ class JobController:
         # earlier task already SUCCEEDED while this task is still PENDING,
         # the aggregate status would be PENDING, which would otherwise make
         # us treat this already-finished task as a fresh start.
-        task_status = await managed_job_state.get_job_status_with_task_id_async(
-            job_id=self._job_id, task_id=task_id)
+        waiter = managed_job_runtime.parked_launch_waiter()
+        if (waiter is not None and self._pool is None and
+                self._job_id not in self.starting):
+            task_status, parked = await (
+                managed_job_state.get_task_launch_state_async(
+                    self._job_id, task_id))
+        else:
+            task_status = await (
+                managed_job_state.get_job_status_with_task_id_async(
+                    job_id=self._job_id, task_id=task_id))
+            parked = False
         action = _task_run_action(task_status)
         if action == _TaskRunAction.SKIP:
             assert task_status is not None
@@ -1378,7 +1388,9 @@ class JobController:
             self.starting_lock,
             self.starting_signal,
             file_mounts_blob_id=file_mounts_blob_id)
-        if not is_resume:
+        if parked:
+            self._strategy_executor.parked_launch_waiter = waiter
+        elif not is_resume:
             submitted_at = time.time()
             if task_id == 0:
                 submitted_at = backend_utils.get_timestamp_from_run_timestamp(
@@ -3173,7 +3185,7 @@ class JobController:
                 failed_syncs[0][1])
 
         # All tasks have started (fresh or resumed): free the launch slot
-        # start_job reserved, as _run_one_task does after set_started. Groups
+        # the claim reserved, as _run_one_task does after set_started. Groups
         # bypass scheduled_launch, so nothing else frees it before job end.
         await self._release_launch_slot()
 
@@ -3872,7 +3884,7 @@ class JobController:
         Used once a job group has started, and before the emergency backoff.
 
         The launching slots are the in-memory ``starting`` set
-        (LAUNCHES_PER_WORKER per worker). A job added at start_job time (or,
+        (LAUNCHES_PER_WORKER per worker). A job added at claim time (or,
         for pool jobs, never removed by scheduled_launch since it yields
         without touching the set) would otherwise hold its slot for the
         whole emergency backoff — up to ~3h — starving new-job admission and
@@ -4285,7 +4297,7 @@ class ControllerManager:
         self._controller_uuid = controller_uuid
         # Global state for active jobs
         self.job_tasks: Dict[int, asyncio.Task] = {}
-        self.starting: Set[int] = set()
+        self.starting = scheduler.LaunchingJobs()
         # Cost units of each job this process claimed whose job loop has not
         # finished; see _claimed_load. Must hold _job_tasks_lock when
         # accessing (JobController receives it as starting_lock).
@@ -4860,7 +4872,6 @@ class ControllerManager:
 
         cost_units = await self._claimed_cost_units(job_id, pool)
         async with self._job_tasks_lock:
-            self.starting.add(job_id)
             self.job_costs[job_id] = cost_units
         task = await create_background_task(
             self.run_job_loop(job_id, log_file, pool))
@@ -5115,6 +5126,30 @@ class ControllerManager:
             units += self.job_costs.get(job_id, controller_utils.JOB_COST_UNITS)
         return jobs, units
 
+    async def _claim_waiting_job(self) -> Optional[Dict[str, Any]]:
+        # Reserve before the database await so a concurrent recovery cannot
+        # strand a claimed job behind the launch limit.
+        async with self._starting_signal:
+            self.starting.claim_pending = scheduler.has_launch_capacity(
+                self.starting)
+        job = None
+        try:
+            job = await managed_job_state.get_waiting_job_async(
+                pid=self._pid,
+                pid_started_at=self._pid_started_at,
+                reattach_only=not self.starting.claim_pending,
+                max_launching_jobs_per_user=(
+                    managed_job_utils.get_max_launching_jobs_per_user()))
+            return job
+        finally:
+            if self.starting.claim_pending:
+                async with self._starting_signal:
+                    self.starting.claim_pending = False
+                    if job is not None and not job['reattaching']:
+                        self.starting.add(job['job_id'])
+                    else:
+                        self._starting_signal.notify()
+
     async def monitor_loop(self):
         """Monitor the job loop."""
         logger.info(f'Starting monitor loop for pid {self._pid}...')
@@ -5140,12 +5175,6 @@ class ControllerManager:
                     pid=pid_str).set(running_units)
                 metrics_lib.SKY_MANAGED_JOBS_LIMIT_LAUNCHES_PER_WORKER.labels(
                     pid=pid_str).set(controller_utils.LAUNCHES_PER_WORKER)
-
-            if starting_count >= controller_utils.LAUNCHES_PER_WORKER:
-                # launching a job takes around 1 minute, so lets wait half that
-                # time
-                await asyncio.sleep(30)
-                continue
 
             # This process's share of the total cap, counted in cost units so
             # cheaper jobs can run more of them, up to MAX_JOBS_PER_WORKER.
@@ -5176,11 +5205,7 @@ class ControllerManager:
 
             # Check if there are any jobs that are waiting to launch
             try:
-                waiting_job = await managed_job_state.get_waiting_job_async(
-                    pid=self._pid,
-                    pid_started_at=self._pid_started_at,
-                    max_launching_jobs_per_user=(
-                        managed_job_utils.get_max_launching_jobs_per_user()))
+                waiting_job = await self._claim_waiting_job()
             except Exception as e:  # pylint: disable=broad-except
                 logger.error(f'Failed to get waiting job: {e}')
                 await asyncio.sleep(5)
