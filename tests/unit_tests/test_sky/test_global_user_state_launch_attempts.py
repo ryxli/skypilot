@@ -312,6 +312,18 @@ def test_swept_attempt_is_not_resumed_by_a_later_launch(tmp_path, monkeypatch):
     assert later != stranded
 
 
+def test_admission_cannot_predate_the_current_request(tmp_path, monkeypatch):
+    """A restored allocation can have bound before the new attempt opened."""
+    _fresh_db(tmp_path, monkeypatch)
+    attempt = _open(cluster='c', start=100.0)
+    global_user_state.record_launch_milestone(attempt,
+                                              _MILESTONE.INSTANCES_REQUESTED,
+                                              110.0)
+    global_user_state.record_launch_milestone_for_cluster(
+        'c', _MILESTONE.ADMITTED, 90.0)
+    assert _rows()[0].admitted == 110.0
+
+
 def test_milestone_can_be_stamped_by_the_on_cloud_name(tmp_path, monkeypatch):
     """Pod labels carry the on-cloud name, not the display one.
 

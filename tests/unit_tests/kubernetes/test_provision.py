@@ -2733,6 +2733,38 @@ class TestWaitForPodsToScheduleBoundPod:
             'out-of-resources error path even though the kubelet has not '
             'populated container_statuses yet.')
 
+    @pytest.mark.parametrize('has_timestamp', [True, False])
+    def test_kai_admission_uses_last_binding(self, monkeypatch, has_timestamp):
+        pods = [
+            self._make_bound_pending_pod(name,
+                                         'cluster',
+                                         pod_scheduled_condition=True)
+            for name in ('worker', 'head')
+        ]
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for pod, age in zip(pods, (15, 30)):
+            pod.status.conditions[0].last_transition_time = (
+                now - datetime.timedelta(seconds=age))
+        if not has_timestamp:
+            pods[0].status.conditions[0].last_transition_time = None
+        monkeypatch.setattr(instance.time, 'time', now.timestamp)
+        self._wire_common_mocks(monkeypatch, pods[0])
+        kubernetes.core_api().list_namespaced_pod.return_value.items = pods
+        state = instance.global_user_state
+        with mock.patch.object(state, 'record_launch_queue_for_cluster') as queue, \
+             mock.patch.object(state, 'record_launch_milestone_for_cluster') as stamp:
+            instance._wait_for_pods_to_schedule('ns',
+                                                'ctx',
+                                                pods,
+                                                30,
+                                                'cn',
+                                                now,
+                                                kai_queue='team')
+        queue.assert_called_once_with('cn', 'team')
+        expected = now.timestamp() - 15 if has_timestamp else now.timestamp()
+        stamp.assert_called_once_with('cn', state.LaunchMilestone.ADMITTED,
+                                      expected)
+
     def test_unbound_pending_pod_times_out_and_raises(self, monkeypatch):
         """A genuinely unschedulable pod (no node_name, no PodScheduled=True)
         must keep the loop waiting and eventually raise once the timeout
