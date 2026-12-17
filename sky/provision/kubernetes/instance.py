@@ -280,6 +280,16 @@ def _pod_is_scheduled(pod) -> bool:
     return False
 
 
+def _pod_binding_time(pod, observed_at: float) -> float:
+    # A parked launch may resume long after binding. Conversely, nodeName
+    # can appear before the condition, so do not wait for another poll.
+    for condition in pod.status.conditions or []:
+        if (condition.type == 'PodScheduled' and condition.status == 'True' and
+                condition.last_transition_time is not None):
+            return min(observed_at, condition.last_transition_time.timestamp())
+    return observed_at
+
+
 def _get_pvc_name(cluster_name: str, volume_name: str) -> str:
     return f'{cluster_name}-{volume_name}'
 
@@ -1206,7 +1216,8 @@ def _wait_for_pods_to_schedule(
         cluster_name: str,
         create_pods_start: datetime.datetime,
         admission_timeout: Optional[int] = None,
-        scheduling_callback: Optional[kai.SchedulingCallback] = None):
+        scheduling_callback: Optional[kai.SchedulingCallback] = None,
+        kai_queue: Optional[str] = None):
     """Wait for all pods to be scheduled.
 
     Wait for all pods including jump pod to be scheduled, and if it
@@ -1223,6 +1234,9 @@ def _wait_for_pods_to_schedule(
     if not new_nodes:
         return
     expected_pod_names = {node.metadata.name for node in new_nodes}
+    if kai_queue is not None:
+        global_user_state.record_launch_queue_for_cluster(
+            cluster_name, kai_queue)
     # Where each expected pod's own event history starts, for explaining one
     # that goes away.
     events_since = _pod_events_since(new_nodes, create_pods_start)
@@ -1472,6 +1486,13 @@ def _wait_for_pods_to_schedule(
         ]
 
         if not unscheduled_pods:
+            if kai_queue is not None:
+                admitted = max(
+                    _pod_binding_time(pods_by_name[name], now)
+                    for name in expected_pod_names)
+                global_user_state.record_launch_milestone_for_cluster(
+                    cluster_name, global_user_state.LaunchMilestone.ADMITTED,
+                    admitted)
             return
 
         # Check if cluster is autoscaling and update spinner message.
@@ -3100,6 +3121,7 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
         cluster_name,
         create_pods_start,
         admission_timeout=provider_config.get('queue_admission_timeout'),
+        kai_queue=provider_config.get('kai_queue'),
         scheduling_callback=kai.queued_launch_check() if uses_kai else None)
     if uses_kai:
         # A no-op for a new cluster. A resize adds pods to a running gang, and
