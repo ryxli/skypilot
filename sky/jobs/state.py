@@ -3323,6 +3323,8 @@ async def get_waiting_job_async(
     pid: int,
     pid_started_at: float,
     max_launching_jobs_per_user: Optional[int] = None,
+    *,
+    reattach_only: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Get the next job that should transition to LAUNCHING.
 
@@ -3362,6 +3364,18 @@ async def get_waiting_job_async(
                 job_info_table.c.schedule_state.in_(active_batch_states),
             )).correlate(None).scalar_subquery()
 
+        # Only serial, non-pool jobs acquire a slot through scheduled_launch
+        # if reattachment turns into a relaunch.
+        running_jobs = sqlalchemy.select(spot_table.c.spot_job_id).where(
+            spot_table.c.status.in_([
+                ManagedJobStatus.RUNNING.value,
+                ManagedJobStatus.WINDING_DOWN.value,
+            ]))
+        serial_job = sqlalchemy.and_(
+            job_info_table.c.pool.is_(None),
+            job_info_table.c.execution.is_distinct_from(
+                DagExecution.PARALLEL.value))
+
         # Select the highest priority waiting job for update (locks the row).
         # Batch jobs are skipped when their pool already has an active batch
         # job; non-batch jobs (including regular pool jobs) are always eligible.
@@ -3387,6 +3401,9 @@ async def get_waiting_job_async(
                 job_info_table.c.priority.desc(),
                 job_info_table.c.spot_job_id.asc(),
             ).limit(1).with_for_update()
+        if reattach_only:
+            select_query = select_query.where(
+                serial_job, job_info_table.c.spot_job_id.in_(running_jobs))
 
         # Execute the select with row locking
         result = await session.execute(select_query)
@@ -3399,20 +3416,25 @@ async def get_waiting_job_async(
         current_state = ManagedJobScheduleState(waiting_job_row[1])
         pool = waiting_job_row[2]
 
-        # Update the job state to LAUNCHING
+        # Classify only the winner, using the task index on spot_job_id.
+        reattaching = sqlalchemy.and_(
+            serial_job,
+            running_jobs.where(spot_table.c.spot_job_id == job_id).exists())
         update_result = await session.execute(
             sqlalchemy.update(job_info_table).where(
                 sqlalchemy.and_(
                     job_info_table.c.spot_job_id == job_id,
+                    reattaching if reattach_only else sqlalchemy.true(),
                     job_info_table.c.schedule_state == current_state.value,
                 )).values({
                     job_info_table.c.schedule_state:
                         ManagedJobScheduleState.LAUNCHING.value,
                     job_info_table.c.controller_pid: pid,
                     job_info_table.c.controller_pid_started_at: pid_started_at,
-                }))
+                }).returning(reattaching))
 
-        if update_result.rowcount != 1:
+        is_reattaching = update_result.scalar_one_or_none()
+        if is_reattaching is None:
             # Update failed, rollback and return None
             await session.rollback()
             return None
@@ -3423,6 +3445,7 @@ async def get_waiting_job_async(
         return {
             'job_id': job_id,
             'pool': pool,
+            'reattaching': is_reattaching,
         }
 
 
