@@ -11,7 +11,7 @@ import sys
 import tempfile
 import textwrap
 import time
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 # Set the environment variables to avoid deduplicating logs and
 # scheduler events. This should be set in driver code, since we are
@@ -176,7 +176,9 @@ def _get_context():
 def _handle_io_stream(io_stream,
                       out_stream,
                       args: _ProcessingArgs,
-                      proc: Optional[subprocess.Popen] = None):
+                      proc: Optional[subprocess.Popen] = None,
+                      log_opener: Optional[Callable[[str],
+                                                    io.TextIOBase]] = None):
     """Process the stream of a process, stopping soon after `proc` exits."""
     if proc is not None:
         exit_bounded_pipe = _ExitBoundedPipe(io_stream.fileno(), proc)
@@ -194,7 +196,8 @@ def _handle_io_stream(io_stream,
                       if args.line_processor is None else args.line_processor)
 
     out = []
-    with open(args.log_path, 'a', encoding='utf-8') as fout:
+    with (log_opener(args.log_path) if log_opener else open(
+            args.log_path, 'a', encoding='utf-8')) as fout:
         with line_processor:
             while True:
                 ctx = _get_context()
@@ -271,6 +274,7 @@ def run_with_log(
     log_cmd: bool = False,
     timeout: Optional[int] = None,
     forward_sigterm: bool = False,
+    log_opener: Optional[Callable[[str], io.TextIOBase]] = None,
     **kwargs,
 ) -> Union[int, Tuple[int, str, str], Tuple[int, int]]:
     """Runs a command and logs its output to a file.
@@ -396,6 +400,7 @@ def run_with_log(
                     _handle_io_stream,
                     args=args,
                     proc=stop_after_exit_of,
+                    log_opener=log_opener,
                 )
                 if proc.stderr is not None:
                     err_args = copy.copy(args)
@@ -403,6 +408,7 @@ def run_with_log(
                     stderr_stream_handler = functools.partial(
                         _handle_io_stream,
                         args=err_args,
+                        log_opener=log_opener,
                         proc=stop_after_exit_of,
                     )
             # Use a timer to enforce timeout during stream processing.
@@ -534,13 +540,15 @@ def add_ray_env_vars(
             env_vars[env_var] = env_dict[env_var]
     return env_vars
 
-def run_bash_command_with_log(bash_command: str,
-                              log_path: str,
-                              env_vars: Optional[Dict[str, str]] = None,
-                              stream_logs: bool = False,
-                              with_ray: bool = False,
-                              streaming_prefix: Optional[str] = None,
-                              forward_sigterm: bool = False):
+def run_bash_command_with_log(
+        bash_command: str,
+        log_path: str,
+        env_vars: Optional[Dict[str, str]] = None,
+        stream_logs: bool = False,
+        with_ray: bool = False,
+        streaming_prefix: Optional[str] = None,
+        forward_sigterm: bool = False,
+        log_opener: Optional[Callable[[str], io.TextIOBase]] = None):
     with tempfile.NamedTemporaryFile('w', prefix='sky_app_',
                                      delete=False) as fp:
         bash_command = make_task_bash_script(bash_command, env_vars=env_vars)
@@ -560,6 +568,7 @@ def run_bash_command_with_log(bash_command: str,
                             with_ray=with_ray,
                             streaming_prefix=streaming_prefix,
                             forward_sigterm=forward_sigterm,
+                            log_opener=log_opener,
                             shell=True)
 
 def run_bash_command_with_log_and_return_pid(

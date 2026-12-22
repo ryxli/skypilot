@@ -9,6 +9,7 @@ To update snapshots when intentional changes are made:
     UPDATE_SNAPSHOT=1 pytest tests/unit_tests/test_sky/backends/test_task_codegen.py
 """
 import ast
+import errno
 import os
 from pathlib import Path
 import shlex
@@ -366,6 +367,21 @@ def _fresh_slurm_driver(command: Optional[str] = 'echo raw setup') -> str:
     return codegen.build()
 
 
+def test_slurm_driver_messages_survive_full_log(tmp_path):
+    driver = _fresh_slurm_driver()
+    prefix = driver[:driver.index('autostop_lib.set_last_active_time_to_now()')]
+    with (tmp_path / 'run.log').open('w') as stream:
+        with mock.patch.object(sys, 'stdout', stream):
+            namespace = {}
+            exec(prefix, namespace)
+            with mock.patch.object(os,
+                                   'write',
+                                   side_effect=OSError(errno.ENOSPC, 'full')):
+                exec("driver_print('Job started', flush=True)", namespace)
+            exec("driver_print('resumed', flush=True)", namespace)
+    assert (tmp_path / 'run.log').read_text().endswith('resumed\n')
+
+
 @pytest.mark.parametrize('ip,rank', [('10.0.0.1', '0'), ('10.0.0.2', '1')])
 def test_slurm_fresh_setup_command_argv(tmp_path, ip, rank) -> None:
     rendered = _fresh_slurm_driver('bash prepare.sh')
@@ -455,6 +471,7 @@ def test_slurm_setup_result_controls_failure_and_cancellation(
     set_status = mock.Mock()
     cancel = mock.Mock()
     namespace: dict[str, object] = {
+        'driver_print': print,
         'setup_returncode': returncode,
         'setup_proc': SimpleNamespace(pid=123),
         'colorama': task_codegen.colorama,

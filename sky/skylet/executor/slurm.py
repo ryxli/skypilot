@@ -16,6 +16,7 @@ import colorama
 
 from sky.skylet import constants
 from sky.skylet.log_lib import run_bash_command_with_log
+from sky.skylet.log_lib import SlurmLog
 from sky.utils import hostlist_utils
 
 # Slurm populates step- and task-scoped SLURM_* variables for the executor's
@@ -291,6 +292,7 @@ def main():
                                            env_vars=env_vars,
                                            stream_logs=True,
                                            streaming_prefix=prefix,
+                                           log_opener=SlurmLog,
                                            forward_sigterm=True)
 
     # For successful tasks in multi-node Slurm jobs (one task per node), wait

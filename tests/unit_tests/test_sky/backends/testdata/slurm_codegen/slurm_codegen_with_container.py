@@ -11,7 +11,7 @@ import sys
 import tempfile
 import textwrap
 import time
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import colorama
 import copy
@@ -20,6 +20,11 @@ import multiprocessing
 import signal
 import threading
 from sky.backends import backend_utils
+from sky.skylet.log_lib import SlurmLog
+
+# Driver messages and srun output share the same log volume.
+driver_log = SlurmLog(sys.stdout.fileno())
+driver_print = functools.partial(print, file=driver_log)
 
 from sky.skylet import autostop_lib
 from sky.skylet import constants
@@ -111,7 +116,9 @@ def _get_context():
 def _handle_io_stream(io_stream,
                       out_stream,
                       args: _ProcessingArgs,
-                      proc: Optional[subprocess.Popen] = None):
+                      proc: Optional[subprocess.Popen] = None,
+                      log_opener: Optional[Callable[[str],
+                                                    io.TextIOBase]] = None):
     """Process the stream of a process, stopping soon after `proc` exits."""
     if proc is not None:
         exit_bounded_pipe = _ExitBoundedPipe(io_stream.fileno(), proc)
@@ -129,7 +136,8 @@ def _handle_io_stream(io_stream,
                       if args.line_processor is None else args.line_processor)
 
     out = []
-    with open(args.log_path, 'a', encoding='utf-8') as fout:
+    with (log_opener(args.log_path) if log_opener else open(
+            args.log_path, 'a', encoding='utf-8')) as fout:
         with line_processor:
             while True:
                 ctx = _get_context()
@@ -206,6 +214,7 @@ def run_with_log(
     log_cmd: bool = False,
     timeout: Optional[int] = None,
     forward_sigterm: bool = False,
+    log_opener: Optional[Callable[[str], io.TextIOBase]] = None,
     **kwargs,
 ) -> Union[int, Tuple[int, str, str], Tuple[int, int]]:
     """Runs a command and logs its output to a file.
@@ -331,6 +340,7 @@ def run_with_log(
                     _handle_io_stream,
                     args=args,
                     proc=stop_after_exit_of,
+                    log_opener=log_opener,
                 )
                 if proc.stderr is not None:
                     err_args = copy.copy(args)
@@ -338,6 +348,7 @@ def run_with_log(
                     stderr_stream_handler = functools.partial(
                         _handle_io_stream,
                         args=err_args,
+                        log_opener=log_opener,
                         proc=stop_after_exit_of,
                     )
             # Use a timer to enforce timeout during stream processing.
@@ -469,13 +480,15 @@ def add_ray_env_vars(
             env_vars[env_var] = env_dict[env_var]
     return env_vars
 
-def run_bash_command_with_log(bash_command: str,
-                              log_path: str,
-                              env_vars: Optional[Dict[str, str]] = None,
-                              stream_logs: bool = False,
-                              with_ray: bool = False,
-                              streaming_prefix: Optional[str] = None,
-                              forward_sigterm: bool = False):
+def run_bash_command_with_log(
+        bash_command: str,
+        log_path: str,
+        env_vars: Optional[Dict[str, str]] = None,
+        stream_logs: bool = False,
+        with_ray: bool = False,
+        streaming_prefix: Optional[str] = None,
+        forward_sigterm: bool = False,
+        log_opener: Optional[Callable[[str], io.TextIOBase]] = None):
     with tempfile.NamedTemporaryFile('w', prefix='sky_app_',
                                      delete=False) as fp:
         bash_command = make_task_bash_script(bash_command, env_vars=env_vars)
@@ -495,6 +508,7 @@ def run_bash_command_with_log(bash_command: str,
                             with_ray=with_ray,
                             streaming_prefix=streaming_prefix,
                             forward_sigterm=forward_sigterm,
+                            log_opener=log_opener,
                             shell=True)
 
 def run_bash_command_with_log_and_return_pid(
@@ -534,7 +548,7 @@ def _cancel_slurm_job_steps():
                 subprocess.run(['scancel', step_id],
                                 check=False, capture_output=True)
     except Exception as e:
-        print(f'Error in _cancel_slurm_job_steps: {e}', flush=True)
+        driver_print(f'Error in _cancel_slurm_job_steps: {e}', flush=True)
         pass
 
 def _slurm_cleanup_handler(signum, _frame):
@@ -552,7 +566,7 @@ node_str = f'1 node{plural}'
 message = ('[2m├── [0m[2m'
            'Waiting for task resources on '
            f'{node_str}.[0m')
-print(message, flush=True)
+driver_print(message, flush=True)
 sky_env_vars_dict = {}
 sky_env_vars_dict['SKYPILOT_INTERNAL_JOB_ID'] = 2
 
@@ -670,7 +684,7 @@ if script or False:
                               stderr=subprocess.STDOUT,
                               text=True)
         for line in proc.stdout:
-            print(line, end='', flush=True)
+            driver_log.write(line)
         proc.wait()
 
         cleanup()
@@ -693,7 +707,7 @@ if script or False:
             pid = result.get('pid', os.getpid())
             msg = f'ERROR: [31mJob 2\'s setup failed with return code {returncode} (pid={pid}).'
             msg += f' See error logs above for more details.[0m'
-            print(msg, flush=True)
+            driver_print(msg, flush=True)
             returncodes = [returncode]
             if int(constants.SKYLET_VERSION) >= 28:
                 job_lib.set_exit_codes(2, returncodes)
@@ -701,7 +715,7 @@ if script or False:
             sys.exit(1)
         time.sleep(0.1)
 
-    print('\x1b[2m└── \x1b[0mJob started. Streaming logs... \x1b[2m(Ctrl-C to exit log streaming; job will not be killed)\x1b[0m', flush=True)
+    driver_print('\x1b[2m└── \x1b[0mJob started. Streaming logs... \x1b[2m(Ctrl-C to exit log streaming; job will not be killed)\x1b[0m', flush=True)
 
     if False:
         job_lib.set_status(2, job_lib.JobStatus.SETTING_UP)
@@ -743,7 +757,7 @@ if script or False:
                                      stderr=subprocess.STDOUT,
                                      text=True)
         for line in setup_proc.stdout:
-            print(line, end='', flush=True)
+            driver_log.write(line)
         setup_proc.wait()
 
         setup_cleanup()
@@ -753,7 +767,7 @@ if script or False:
             setup_pid = setup_proc.pid
             msg = f'ERROR: [31mJob 2\'s setup failed with return code {setup_returncode} (pid={setup_pid}).'
             msg += f' See error logs above for more details.[0m'
-            print(msg, flush=True)
+            driver_print(msg, flush=True)
             job_lib.set_status(2, job_lib.JobStatus.FAILED_SETUP)
             # Cancel the srun spawned by run_thread_func.
             _cancel_slurm_job_steps()
@@ -800,7 +814,7 @@ if sum(returncodes) != 0:
         # Find the first non-137 return code
         non_137 = next(r for r in returncodes if r != 137)
         reason = f'(A Worker failed with return code {non_137}, SkyPilot cleaned up the processes on other nodes with return code 137)'
-    print('ERROR: [31mJob 2 failed with '
+    driver_print('ERROR: [31mJob 2 failed with '
           'return code list:[0m',
           returncodes,
           reason,
