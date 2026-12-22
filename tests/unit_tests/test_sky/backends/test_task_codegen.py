@@ -367,8 +367,10 @@ def _fresh_slurm_driver(command: Optional[str] = 'echo raw setup') -> str:
     return codegen.build()
 
 
-def test_slurm_driver_messages_survive_full_log(tmp_path):
+def test_slurm_driver_messages_survive_full_log(tmp_path, monkeypatch):
     driver = _fresh_slurm_driver()
+    # Run the new driver on a pre-upgrade worker.
+    monkeypatch.delattr(task_codegen.log_lib, 'SlurmLog')
     prefix = driver[:driver.index('autostop_lib.set_last_active_time_to_now()')]
     with (tmp_path / 'run.log').open('w') as stream:
         with mock.patch.object(sys, 'stdout', stream):

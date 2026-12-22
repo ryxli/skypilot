@@ -748,13 +748,18 @@ class SlurmCodeGen(TaskCodeGen):
             textwrap.dedent("""\
             import colorama
             import copy
+            import errno
             import json
             import multiprocessing
             import signal
+            import syslog
             import threading
             from sky.backends import backend_utils
-            from sky.skylet.log_lib import SlurmLog
-
+            """))
+        # An existing Slurm allocation may still run a wheel without SlurmLog.
+        self._code.append(inspect.getsource(log_lib.SlurmLog))
+        self._code.append(
+            textwrap.dedent("""\
             # Driver messages and srun output share the same log volume.
             driver_log = SlurmLog(sys.stdout.fileno())
             driver_print = functools.partial(print, file=driver_log)
