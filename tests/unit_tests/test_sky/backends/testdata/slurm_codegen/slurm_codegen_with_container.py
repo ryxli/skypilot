@@ -15,12 +15,65 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import colorama
 import copy
+import errno
 import json
 import multiprocessing
 import signal
+import syslog
 import threading
 from sky.backends import backend_utils
-from sky.skylet.log_lib import SlurmLog
+
+class SlurmLog(io.TextIOBase):
+    """Keep draining Slurm pipes when the log volume runs out of space."""
+
+    def __init__(self, target: Union[str, int]) -> None:
+        self._target = target
+        self._fd = target if isinstance(target, int) else None
+        self._dropped = 0
+
+    def write(self, line: str) -> int:
+        length = len(line)
+        try:
+            if self._fd is None:
+                assert isinstance(self._target, str)
+                self._fd = os.open(self._target,
+                                   os.O_WRONLY | os.O_APPEND | os.O_CREAT,
+                                   0o666)
+            if self._dropped:
+                line = (f'[SkyPilot] Log volume full; lost output from '
+                        f'{self._dropped} writes.\n' + line)
+            # An unbuffered write can succeed with only part of a line.
+            remaining = memoryview(line.encode('utf-8'))
+            while remaining:
+                written = os.write(self._fd, remaining)
+                if not written:
+                    raise OSError(errno.EIO, 'Zero-length log write')
+                remaining = remaining[written:]
+            self._dropped = 0
+        except OSError as exc:
+            self._report_log_loss(exc)
+        return length
+
+    def _report_log_loss(self, exc: OSError) -> None:
+        if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise exc
+        if not self._dropped:
+            # Driver stderr is on the same full filesystem.
+            syslog.syslog(
+                syslog.LOG_WARNING, f'Slurm job {os.getenv("SLURM_JOB_ID")}: '
+                f'log volume full, dropping output: {exc}')
+        self._dropped += 1
+
+    def close(self) -> None:
+        super().close()
+        if self._fd is not None and isinstance(self._target, str):
+            # NFS may report a deferred write failure on close. Never retry
+            # close: the kernel may already have recycled the descriptor.
+            fd, self._fd = self._fd, None
+            try:
+                os.close(fd)
+            except OSError as exc:
+                self._report_log_loss(exc)
 
 # Driver messages and srun output share the same log volume.
 driver_log = SlurmLog(sys.stdout.fileno())
