@@ -782,16 +782,17 @@ class TestGetJobNodes:
 
         with mock.patch.object(client._runner, 'run') as mock_run:
             mock_run.side_effect = [
-                # First call: squeue output with hostnames
-                (0, 'worker-1 worker-1\nworker-10 worker-10', ''),
+                # Mixed DNS and literal addresses must retain scheduler order.
+                (0, 'worker-1 worker-1\nworker-2 10.20.30.2\n'
+                 'worker-10 worker-10', ''),
                 # Second call: resolve loop output (hostname ip per line)
                 (0, 'worker-1 10.20.30.1\nworker-10 10.20.30.10', ''),
             ]
 
             nodes, node_ips = client.get_job_nodes('12345')
 
-            assert nodes == ['worker-1', 'worker-10']
-            assert node_ips == ['10.20.30.1', '10.20.30.10']
+            assert nodes == ['worker-1', 'worker-2', 'worker-10']
+            assert node_ips == ['10.20.30.1', '10.20.30.2', '10.20.30.10']
 
             # Verify only 2 SSH calls were made (not 1 + N)
             assert mock_run.call_count == 2

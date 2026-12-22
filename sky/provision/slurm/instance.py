@@ -1585,7 +1585,7 @@ def _allocation_exit_code_script(skypilot_runtime_dir: str) -> str:
                       f'{shlex.quote(skypilot_runtime_dir)}')
     return f"""{export_runtime}
 if [ ! -f {shlex.quote(db_path)} ]; then
-    echo 0
+    echo 1
 else
 {skylet_constants.SKY_SLURM_PYTHON_CMD} - {shlex.quote(db_path)} <<'SKY_JOB_EXIT_CODE'
 import pathlib
@@ -1593,13 +1593,15 @@ import sqlite3
 import sys
 
 path = pathlib.Path(sys.argv[1])
-code = 0
+code = 1
 if path.exists():
     with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as conn:
         row = conn.execute(
             'SELECT status, exit_codes FROM jobs ORDER BY job_id DESC LIMIT 1'
         ).fetchone()
-    if row is not None and row[0] != 'SUCCEEDED':
+    if row is not None and row[0] == 'SUCCEEDED':
+        code = 0
+    elif row is not None:
         codes = [int(value) for value in (row[1] or '').split(',') if value]
         codes = [128 - value if value < 0 else value for value in codes]
         # A rank that failed on its own names the cause; its peers only
@@ -3118,8 +3120,22 @@ def _cache_slurm_allocation_exit_code(
     """Capture the result before stopping container keepers triggers EXIT."""
     runtime_dir = _resolve_skypilot_runtime_dir(client, provider_config,
                                                 cluster_name_on_cloud)
+    result_script = _allocation_exit_code_script(runtime_dir)
+    if len(nodes) > 1:
+        # Broadcast the keeper's result, not each worker's empty local state.
+        _, output = _run_on_login_node(
+            login_node_runner,
+            shlex.split(_srun_on_node(job_id, nodes[0], result_script)),
+            'Failed to read the Slurm allocation exit code.')
+        result = output.strip()
+        if not result.isdecimal() or int(result) > 255:
+            logger.warning(
+                'Invalid keeper exit code for job %s; recording '
+                'failure.', job_id)
+            result = '1'
+        result_script = f'echo {result}'
     script = ('set -e\n'
-              f'({_allocation_exit_code_script(runtime_dir)}\n'
+              f'({result_script}\n'
               f') > {shlex.quote(runtime_dir + ".exitcode." + job_id)}')
     command = ('srun --propagate=NONE --unbuffered --overlap --chdir=/tmp '
                f'--jobid={shlex.quote(job_id)} '
@@ -3260,9 +3276,26 @@ def _cancel_slurm_job(
             f'Job for cluster {cluster_name_on_cloud} is already completing. '
             'No action needed.')
     elif inside_slurm_cluster:
-        # The sbatch EXIT trap performs cleanup after Slurm accepts the
-        # cancellation. A post-cancel wait cannot complete because scancel
-        # reaps the skylet performing this stop.
+        # TERM reaps the keeper. Publish its local result before signalling,
+        # so the batch host never needs to start a step during teardown.
+        job_id = os.environ.get('SLURM_JOB_ID')
+        runtime = os.environ.get(skylet_constants.SKY_RUNTIME_DIR_ENV_VAR_KEY)
+        if job_id and runtime and os.environ.get('SLURM_JOB_NUM_NODES') != '1':
+            try:
+                batch = client.get_job_fields(job_id)['BatchHost']
+                cache = shlex.quote(f'{runtime}.exitcode.{job_id}')
+                result = subprocess.check_output(
+                    ['bash', '-c',
+                     _allocation_exit_code_script(runtime)],
+                    timeout=30)
+                command = _srun_on_node(job_id, batch, f'cat > {cache}')
+                subprocess.run(shlex.split(command),
+                               input=result,
+                               check=True,
+                               timeout=30)
+            except (KeyError, exceptions.CommandError, OSError,
+                    subprocess.SubprocessError) as exc:
+                logger.warning('Could not cache job %s result: %s', job_id, exc)
         client.cancel_jobs_by_name(cluster_name_on_cloud,
                                    signal='TERM',
                                    full=True)
@@ -3380,7 +3413,8 @@ def terminate_instances(
             pre_batch_cancel = lambda: _cleanup_slurm_allocation(
                 client, login_node_runner, cluster_name_on_cloud,
                 provider_config, job_id, nodes)
-            if provider_config.get('container_image') is not None:
+            if (len(nodes) > 1 or
+                    provider_config.get('container_image') is not None):
                 pre_step_cancel = lambda: _cache_slurm_allocation_exit_code(
                     client, login_node_runner, cluster_name_on_cloud,
                     provider_config, job_id, nodes)

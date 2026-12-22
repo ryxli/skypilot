@@ -2368,7 +2368,8 @@ class TestWaitForJobNodes:
 
 
 @pytest.mark.parametrize('rows,expected', [
-    ([], 0),
+    ([], 1),
+    ([('FAILED_DRIVER', None)], 1),
     ([('FAILED', '7')], 7),
     ([('FAILED', '0,7,0')], 7),
     ([('FAILED', '-15')], 143),
@@ -2404,7 +2405,57 @@ def test_allocation_exit_code_before_job_database_exists(tmp_path):
         capture_output=True,
         text=True,
         check=True)
-    assert result.stdout.strip() == '0'
+    assert result.stdout.strip() == '1'
+
+
+@pytest.mark.parametrize('status,expected', [('SUCCEEDED', 0),
+                                             ('FAILED_DRIVER', 1),
+                                             ('FAILED', 23)])
+def test_batch_term_uses_keeper_database(tmp_path, status, expected,
+                                         monkeypatch):
+    keeper = tmp_path / 'keeper'
+    (keeper / '.sky').mkdir(parents=True)
+    with sqlite3.connect(keeper / '.sky/jobs.db') as conn:
+        conn.execute('CREATE TABLE jobs (job_id INTEGER PRIMARY KEY, '
+                     'status TEXT, exit_codes TEXT)')
+        conn.execute('INSERT INTO jobs VALUES (1, ?, ?)',
+                     (status, '23' if status == 'FAILED' else None))
+    script = instance.render_provision_script(
+        cluster_name_on_cloud='probe',
+        resources={
+            'cpus': 1,
+            'memory': 0
+        },
+        num_nodes=2,
+        partition='dev',
+        partition_info=instance.slurm.SlurmPartition('dev', False, 3600, None),
+        proctrack_type='cgroup',
+        remote_home_dir=str(tmp_path),
+        sky_base_dir=str(tmp_path),
+        skypilot_runtime_dir=str(tmp_path / 'batch'),
+        snapshot_dir=str(tmp_path / 'snapshot'))
+    # Model separate node-local filesystems. No jobs.db on the batch host.
+    monkeypatch.setenv('SLURM_JOB_ID', '123')
+    monkeypatch.setenv('SLURM_JOB_NUM_NODES', '2')
+    monkeypatch.setenv('SKY_RUNTIME_DIR', str(keeper))
+    client = mock.Mock()
+    client.get_jobs_state_by_name.return_value = ['RUNNING']
+    client.get_job_fields.return_value = {'BatchHost': 'batch'}
+
+    def batch_step(job_id, node, command):
+        assert (job_id, node) == ('123', 'batch')
+        command = command.replace(str(keeper), str(tmp_path / 'batch'))
+        return shlex.join(['bash', '-c', command])
+
+    monkeypatch.setattr(instance, '_srun_on_node', batch_step)
+    instance._cancel_slurm_job(client, 'probe', inside_slurm_cluster=True)
+    handler = script[script.index('terminate() {'):script.
+                     index('trap terminate TERM')]
+    result = subprocess.run(['bash', '-c', handler + 'terminate'],
+                            capture_output=True,
+                            text=True,
+                            check=False)
+    assert result.returncode == expected, result.stderr
 
 
 @pytest.mark.parametrize('cached', [False, True])
@@ -2461,7 +2512,7 @@ def test_allocation_exit_code_without_system_python(tmp_path, has_database):
                             capture_output=True,
                             text=True,
                             check=True)
-    assert result.stdout.strip() == '0'
+    assert result.stdout.strip() == ('0' if has_database else '1')
     assert result.stderr == ''
 
 
