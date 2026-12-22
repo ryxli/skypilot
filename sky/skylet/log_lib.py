@@ -3,6 +3,7 @@
 This is a remote utility module that provides logging functionality.
 """
 import copy
+import errno
 import functools
 import io
 import multiprocessing.pool
@@ -15,12 +16,13 @@ import shlex
 import signal
 import subprocess
 import sys
+import syslog
 import tempfile
 import textwrap
 import threading
 import time
-from typing import (BinaryIO, Dict, Iterable, Iterator, List, Optional, TextIO,
-                    Tuple, Union)
+from typing import (BinaryIO, Callable, Dict, Iterable, Iterator, List,
+                    Optional, TextIO, Tuple, Union)
 
 import colorama
 
@@ -99,6 +101,59 @@ class _ExitBoundedPipe(io.RawIOBase):
                 return os.readv(self._fd, [buffer])
 
 
+class SlurmLog(io.TextIOBase):
+    """Keep draining Slurm pipes when the log volume runs out of space."""
+
+    def __init__(self, target: Union[str, int]) -> None:
+        self._target = target
+        self._fd = target if isinstance(target, int) else None
+        self._dropped = 0
+
+    def write(self, line: str) -> int:
+        length = len(line)
+        try:
+            if self._fd is None:
+                assert isinstance(self._target, str)
+                self._fd = os.open(self._target,
+                                   os.O_WRONLY | os.O_APPEND | os.O_CREAT,
+                                   0o666)
+            if self._dropped:
+                line = (f'[SkyPilot] Log volume full; lost output from '
+                        f'{self._dropped} writes.\n' + line)
+            # An unbuffered write can succeed with only part of a line.
+            remaining = memoryview(line.encode('utf-8'))
+            while remaining:
+                written = os.write(self._fd, remaining)
+                if not written:
+                    raise OSError(errno.EIO, 'Zero-length log write')
+                remaining = remaining[written:]
+            self._dropped = 0
+        except OSError as exc:
+            self._report_log_loss(exc)
+        return length
+
+    def _report_log_loss(self, exc: OSError) -> None:
+        if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise exc
+        if not self._dropped:
+            # Driver stderr is on the same full filesystem.
+            syslog.syslog(
+                syslog.LOG_WARNING, f'Slurm job {os.getenv("SLURM_JOB_ID")}: '
+                f'log volume full, dropping output: {exc}')
+        self._dropped += 1
+
+    def close(self) -> None:
+        super().close()
+        if self._fd is not None and isinstance(self._target, str):
+            # NFS may report a deferred write failure on close. Never retry
+            # close: the kernel may already have recycled the descriptor.
+            fd, self._fd = self._fd, None
+            try:
+                os.close(fd)
+            except OSError as exc:
+                self._report_log_loss(exc)
+
+
 class _ProcessingArgs:
     """Arguments for processing logs."""
 
@@ -134,7 +189,9 @@ def _get_context():
 def _handle_io_stream(io_stream,
                       out_stream,
                       args: _ProcessingArgs,
-                      proc: Optional[subprocess.Popen] = None):
+                      proc: Optional[subprocess.Popen] = None,
+                      log_opener: Optional[Callable[[str],
+                                                    io.TextIOBase]] = None):
     """Process the stream of a process, stopping soon after `proc` exits."""
     if proc is not None:
         exit_bounded_pipe = _ExitBoundedPipe(io_stream.fileno(), proc)
@@ -152,7 +209,8 @@ def _handle_io_stream(io_stream,
                       if args.line_processor is None else args.line_processor)
 
     out = []
-    with open(args.log_path, 'a', encoding='utf-8') as fout:
+    with (log_opener(args.log_path) if log_opener else open(
+            args.log_path, 'a', encoding='utf-8')) as fout:
         with line_processor:
             while True:
                 ctx = _get_context()
@@ -231,6 +289,7 @@ def run_with_log(
     log_cmd: bool = False,
     timeout: Optional[int] = None,
     forward_sigterm: bool = False,
+    log_opener: Optional[Callable[[str], io.TextIOBase]] = None,
     **kwargs,
 ) -> Union[int, Tuple[int, str, str], Tuple[int, int]]:
     """Runs a command and logs its output to a file.
@@ -356,6 +415,7 @@ def run_with_log(
                     _handle_io_stream,
                     args=args,
                     proc=stop_after_exit_of,
+                    log_opener=log_opener,
                 )
                 if proc.stderr is not None:
                     err_args = copy.copy(args)
@@ -363,6 +423,7 @@ def run_with_log(
                     stderr_stream_handler = functools.partial(
                         _handle_io_stream,
                         args=err_args,
+                        log_opener=log_opener,
                         proc=stop_after_exit_of,
                     )
             # Use a timer to enforce timeout during stream processing.
@@ -497,13 +558,15 @@ def add_ray_env_vars(
     return env_vars
 
 
-def run_bash_command_with_log(bash_command: str,
-                              log_path: str,
-                              env_vars: Optional[Dict[str, str]] = None,
-                              stream_logs: bool = False,
-                              with_ray: bool = False,
-                              streaming_prefix: Optional[str] = None,
-                              forward_sigterm: bool = False):
+def run_bash_command_with_log(
+        bash_command: str,
+        log_path: str,
+        env_vars: Optional[Dict[str, str]] = None,
+        stream_logs: bool = False,
+        with_ray: bool = False,
+        streaming_prefix: Optional[str] = None,
+        forward_sigterm: bool = False,
+        log_opener: Optional[Callable[[str], io.TextIOBase]] = None):
     with tempfile.NamedTemporaryFile('w', prefix='sky_app_',
                                      delete=False) as fp:
         bash_command = make_task_bash_script(bash_command, env_vars=env_vars)
@@ -523,6 +586,7 @@ def run_bash_command_with_log(bash_command: str,
                             with_ray=with_ray,
                             streaming_prefix=streaming_prefix,
                             forward_sigterm=forward_sigterm,
+                            log_opener=log_opener,
                             shell=True)
 
 

@@ -27,6 +27,8 @@ logger = sky_logging.init_logger(__name__)
 class TaskCodeGen:
     """Base code generator for task execution on Ray and Slurm."""
 
+    _print = 'print'
+
     def __init__(self) -> None:
         # Code generated so far, to be joined via '\n'.
         self._code: List[str] = []
@@ -56,7 +58,7 @@ class TaskCodeGen:
             import tempfile
             import textwrap
             import time
-            from typing import Dict, List, Optional, Tuple, Union
+            from typing import Callable, Dict, List, Optional, Tuple, Union
             """))
 
     def _add_skylet_imports(self) -> None:
@@ -96,7 +98,7 @@ class TaskCodeGen:
             message = ('{ux_utils.INDENT_SYMBOL}{colorama.Style.DIM}'
                        'Waiting for task resources on '
                        f'{{node_str}}.{colorama.Style.RESET_ALL}')
-            print(message, flush=True)"""))
+            {self._print}(message, flush=True)"""))
 
     def _get_job_started_msg(self) -> str:
         """Returns the 'Job started' streaming message with ANSI formatting."""
@@ -287,7 +289,7 @@ class TaskCodeGen:
                     # Find the first non-137 return code
                     non_137 = next(r for r in returncodes if r != 137)
                     reason = f'(A Worker failed with return code {{non_137}}, SkyPilot cleaned up the processes on other nodes with return code 137)'
-                print('ERROR: {colorama.Fore.RED}Job {self.job_id} failed with '
+                {self._print}('ERROR: {colorama.Fore.RED}Job {self.job_id} failed with '
                       'return code list:{colorama.Style.RESET_ALL}',
                       returncodes,
                       reason,
@@ -708,6 +710,8 @@ class RayCodeGen(TaskCodeGen):
 class SlurmCodeGen(TaskCodeGen):
     """Code generator for task execution on Slurm using native srun."""
 
+    _print = 'driver_print'
+
     def __init__(
         self,
         slurm_job_id: str,
@@ -744,11 +748,21 @@ class SlurmCodeGen(TaskCodeGen):
             textwrap.dedent("""\
             import colorama
             import copy
+            import errno
             import json
             import multiprocessing
             import signal
+            import syslog
             import threading
             from sky.backends import backend_utils
+            """))
+        # An existing Slurm allocation may still run a wheel without SlurmLog.
+        self._code.append(inspect.getsource(log_lib.SlurmLog))
+        self._code.append(
+            textwrap.dedent("""\
+            # Driver messages and srun output share the same log volume.
+            driver_log = SlurmLog(sys.stdout.fileno())
+            driver_print = functools.partial(print, file=driver_log)
             """))
         self._add_skylet_imports()
 
@@ -780,7 +794,7 @@ class SlurmCodeGen(TaskCodeGen):
                             subprocess.run(['scancel', step_id],
                                             check=False, capture_output=True)
                 except Exception as e:
-                    print(f'Error in _cancel_slurm_job_steps: {{e}}', flush=True)
+                    driver_print(f'Error in _cancel_slurm_job_steps: {{e}}', flush=True)
                     pass
 
             def _slurm_cleanup_handler(signum, _frame):
@@ -1024,7 +1038,7 @@ class SlurmCodeGen(TaskCodeGen):
                                           stderr=subprocess.STDOUT,
                                           text=True)
                     for line in proc.stdout:
-                        print(line, end='', flush=True)
+                        driver_log.write(line)
                     proc.wait()
 
                     cleanup()
@@ -1047,7 +1061,7 @@ class SlurmCodeGen(TaskCodeGen):
                         pid = result.get('pid', os.getpid())
                         msg = f'ERROR: {colorama.Fore.RED}Job {self.job_id}\\'s setup failed with return code {{returncode}} (pid={{pid}}).'
                         msg += f' See error logs above for more details.{colorama.Style.RESET_ALL}'
-                        print(msg, flush=True)
+                        driver_print(msg, flush=True)
                         returncodes = [returncode]
                         if int(constants.SKYLET_VERSION) >= 28:
                             job_lib.set_exit_codes({self.job_id!r}, returncodes)
@@ -1055,7 +1069,7 @@ class SlurmCodeGen(TaskCodeGen):
                         sys.exit(1)
                     time.sleep(0.1)
 
-                print({streaming_msg!r}, flush=True)
+                driver_print({streaming_msg!r}, flush=True)
 
                 if {has_setup_cmd!r}:
                     job_lib.set_status({self.job_id!r}, job_lib.JobStatus.SETTING_UP)
@@ -1097,7 +1111,7 @@ class SlurmCodeGen(TaskCodeGen):
                                                  stderr=subprocess.STDOUT,
                                                  text=True)
                     for line in setup_proc.stdout:
-                        print(line, end='', flush=True)
+                        driver_log.write(line)
                     setup_proc.wait()
 
                     setup_cleanup()
@@ -1107,7 +1121,7 @@ class SlurmCodeGen(TaskCodeGen):
                         setup_pid = setup_proc.pid
                         msg = f'ERROR: {colorama.Fore.RED}Job {self.job_id}\\'s setup failed with return code {{setup_returncode}} (pid={{setup_pid}}).'
                         msg += f' See error logs above for more details.{colorama.Style.RESET_ALL}'
-                        print(msg, flush=True)
+                        driver_print(msg, flush=True)
                         job_lib.set_status({self.job_id!r}, job_lib.JobStatus.FAILED_SETUP)
                         # Cancel the srun spawned by run_thread_func.
                         _cancel_slurm_job_steps()
