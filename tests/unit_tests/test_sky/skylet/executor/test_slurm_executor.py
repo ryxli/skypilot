@@ -2,6 +2,8 @@
 # pylint: disable=protected-access
 import errno
 import os
+import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -77,6 +79,77 @@ def test_unset_step_scoped_slurm_env():
         assert result[name] == 'UNSET', f'{name} leaked into user script env'
     for name, value in _JOB_SCOPED_VARS.items():
         assert result[name] == value, f'{name} was wrongly unset'
+
+
+def test_executor_forwards_sigterm_and_returns_script_exit_code(tmp_path):
+    marker = tmp_path / 'terminated'
+    ready = tmp_path / 'ready'
+    script = (
+        f"trap 'sleep 0.2; touch {shlex.quote(str(marker))}; exit 42' TERM\n"
+        f'echo $$ > {shlex.quote(str(ready))}\n'
+        'while true; do sleep 0.1; done\n')
+    env = dict(os.environ,
+               SLURM_PROCID='0',
+               SLURM_NNODES='1',
+               SLURM_JOB_NODELIST='localhost')
+    command = [
+        sys.executable, '-c', 'from sky.skylet.executor import slurm; '
+        'slurm._get_ip_address = lambda: "127.0.0.1"; slurm.main()', '--script',
+        script, '--log-dir',
+        str(tmp_path / 'logs'), '--cluster-num-nodes', '1', '--cluster-ips',
+        '127.0.0.1'
+    ]
+    with subprocess.Popen(command,
+                          env=env,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE,
+                          text=True) as proc:
+        try:
+            deadline = time.monotonic() + 30
+            while not ready.exists() and proc.poll() is None:
+                assert time.monotonic() < deadline, 'script did not start'
+                time.sleep(0.05)
+            assert ready.exists(), proc.communicate(timeout=5)
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=15)
+            assert marker.exists(), (stdout, stderr)
+            assert proc.returncode == 42, (stdout, stderr)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            if ready.exists():
+                try:
+                    os.killpg(int(ready.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def test_executor_reports_failed_task_with_inherited_log_pipes(tmp_path):
+    release = tmp_path / 'release'
+    script = (
+        f'(while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.1; done) &\n'
+        'printf "last stdout"; printf "last stderr" >&2; exit 17')
+    try:
+        result = subprocess.run([
+            sys.executable, '-c', 'from sky.skylet.executor import slurm; '
+            'slurm._get_ip_address = lambda: "127.0.0.1"; slurm.main()',
+            '--script', script, '--log-dir',
+            str(tmp_path), '--cluster-num-nodes', '2', '--cluster-ips',
+            '127.0.0.1,127.0.0.2'
+        ],
+                                env=dict(os.environ,
+                                         SLURM_PROCID='0',
+                                         SLURM_NNODES='2',
+                                         SLURM_JOB_NODELIST='localhost'),
+                                capture_output=True,
+                                text=True,
+                                timeout=15,
+                                check=False)
+        assert result.returncode == 17, result.stderr
+        log = (tmp_path / '0-head.log').read_text()
+        assert 'last stdout' in log and 'last stderr' in log
+    finally:
+        release.touch()
 
 
 def _fail_reads_under(monkeypatch, run_done_dir, exc_factory, num_failures):

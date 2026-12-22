@@ -10,6 +10,7 @@ import os
 import queue as queue_lib
 import re
 import select
+import selectors
 import shlex
 import signal
 import subprocess
@@ -50,6 +51,54 @@ LOG_FILE_START_STREAMING_AT = 'Waiting for task resources on '
 DEFAULT_LOG_CHUNK_SIZE = 16 * 1024  # 16KiB
 
 
+class _ExitBoundedPipe(io.RawIOBase):
+    """Reads a command's output pipe until shortly after the command exits.
+
+    EOF never comes while a descendant that outlived the command still holds the
+    pipe, such as a DataLoader worker orphaned by a killed torchrun rank. Job
+    driver code inlines this class, so it uses only modules that code imports.
+    """
+    # How long output is still read after the command exits, so its last lines
+    # reach the log.
+    DRAIN_AFTER_EXIT_SECONDS = 1.0
+    # How often a quiet pipe is checked for the command's exit.
+    EXIT_CHECK_INTERVAL_SECONDS = 0.5
+
+    def __init__(self, fd: int, proc: subprocess.Popen) -> None:
+        super().__init__()
+        self._fd = fd  # Popen owns and closes this descriptor.
+        self._proc = proc
+        self._selector = selectors.PollSelector()
+        self._selector.register(fd, selectors.EVENT_READ)
+        self._drain_until: Optional[float] = None
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: memoryview) -> int:
+        while True:
+            if hasattr(os, 'waitid'):
+                # Leave the launcher waitable until logs finish. Reaping it
+                # early wakes the subprocess cleanup daemon.
+                status = os.waitid(os.P_PID, self._proc.pid,
+                                   os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                exited = status is not None
+            else:
+                # Older macOS Pythons lack waitid; cluster nodes run Linux.
+                exited = self._proc.poll() is not None
+            if exited:
+                # Keep the command's last output without waiting for an
+                # orphan's EOF. Check even on a busy pipe, not just when a read
+                # stalls.
+                now = time.monotonic()
+                if self._drain_until is None:
+                    self._drain_until = now + self.DRAIN_AFTER_EXIT_SECONDS
+                elif now >= self._drain_until:
+                    return 0
+            if self._selector.select(timeout=self.EXIT_CHECK_INTERVAL_SECONDS):
+                return os.readv(self._fd, [buffer])
+
+
 class _ProcessingArgs:
     """Arguments for processing logs."""
 
@@ -82,8 +131,14 @@ def _get_context():
         return None
 
 
-def _handle_io_stream(io_stream, out_stream, args: _ProcessingArgs):
-    """Process the stream of a process."""
+def _handle_io_stream(io_stream,
+                      out_stream,
+                      args: _ProcessingArgs,
+                      proc: Optional[subprocess.Popen] = None):
+    """Process the stream of a process, stopping soon after `proc` exits."""
+    if proc is not None:
+        exit_bounded_pipe = _ExitBoundedPipe(io_stream.fileno(), proc)
+        io_stream = io.BufferedReader(exit_bounded_pipe)
     out_io = io.TextIOWrapper(io_stream,
                               encoding='utf-8',
                               newline='',
@@ -175,9 +230,14 @@ def run_with_log(
     streaming_prefix: Optional[str] = None,
     log_cmd: bool = False,
     timeout: Optional[int] = None,
+    forward_sigterm: bool = False,
     **kwargs,
 ) -> Union[int, Tuple[int, str, str], Tuple[int, int]]:
     """Runs a command and logs its output to a file.
+
+    Outside a coroutine, output is read until shortly after the command exits,
+    not until EOF: a background process the command leaves holding its stdout
+    does not keep it running.
 
     Args:
         cmd: The command to run.
@@ -192,6 +252,8 @@ def run_with_log(
         timeout: Optional timeout in seconds. If the command does not complete
             within this time, it will be terminated and TimeoutExpired will be
             raised. None means no timeout (default).
+        forward_sigterm: Whether to forward SIGTERM to the command's process
+            group while waiting for its exit. Only for dedicated executors.
 
     Returns the returncode or returncode, stdout and stderr of the command.
       Note that the stdout and stderr is already decoded.
@@ -231,6 +293,18 @@ def run_with_log(
                           shell=shell,
                           stdin=stdin,
                           **kwargs) as proc:
+        previous_sigterm_handler = None
+        if forward_sigterm:
+
+            def _forward_sigterm(signum, frame):
+                del frame
+                try:
+                    os.killpg(proc.pid, signum)
+                except ProcessLookupError:
+                    pass
+
+            previous_sigterm_handler = signal.signal(signal.SIGTERM,
+                                                     _forward_sigterm)
         try:
             if ctx is not None:
                 # When runs in coroutine, use kill_pg if available to avoid
@@ -277,9 +351,11 @@ def run_with_log(
                     replace_crlf=with_ray,
                     streaming_prefix=formatted_streaming_prefix,
                 )
+                stop_after_exit_of = proc if ctx is None else None
                 stdout_stream_handler = functools.partial(
                     _handle_io_stream,
                     args=args,
+                    proc=stop_after_exit_of,
                 )
                 if proc.stderr is not None:
                     err_args = copy.copy(args)
@@ -287,6 +363,7 @@ def run_with_log(
                     stderr_stream_handler = functools.partial(
                         _handle_io_stream,
                         args=err_args,
+                        proc=stop_after_exit_of,
                     )
             # Use a timer to enforce timeout during stream processing.
             # Without this, process_subprocess_stream blocks until the process
@@ -356,6 +433,9 @@ def run_with_log(
             # causing the stream handling stuck at `readline`.
             subprocess_utils.kill_children_processes()
             raise
+        finally:
+            if forward_sigterm:
+                signal.signal(signal.SIGTERM, previous_sigterm_handler)
 
 
 def make_task_bash_script(codegen: str,
@@ -422,7 +502,8 @@ def run_bash_command_with_log(bash_command: str,
                               env_vars: Optional[Dict[str, str]] = None,
                               stream_logs: bool = False,
                               with_ray: bool = False,
-                              streaming_prefix: Optional[str] = None):
+                              streaming_prefix: Optional[str] = None,
+                              forward_sigterm: bool = False):
     with tempfile.NamedTemporaryFile('w', prefix='sky_app_',
                                      delete=False) as fp:
         bash_command = make_task_bash_script(bash_command, env_vars=env_vars)
@@ -432,12 +513,16 @@ def run_bash_command_with_log(bash_command: str,
 
         # Need this `-i` option to make sure `source ~/.bashrc` work.
         inner_command = f'/bin/bash -i {script_path}'
+        if forward_sigterm:
+            # Keep the script's exit code when TERM reaches the whole group.
+            inner_command = f'exec {inner_command}'
 
         return run_with_log(inner_command,
                             log_path,
                             stream_logs=stream_logs,
                             with_ray=with_ray,
                             streaming_prefix=streaming_prefix,
+                            forward_sigterm=forward_sigterm,
                             shell=True)
 
 

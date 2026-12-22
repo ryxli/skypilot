@@ -1042,9 +1042,10 @@ class SlurmClient:
                 if len(parts) >= 2:
                     node_name = parts[0]
                     node_addr = parts[1]
+                    # Reserve the keeper's position before resolving DNS.
+                    node_info[node_name] = node_addr
                     try:
                         ipaddress.ip_address(node_addr)
-                        node_info[node_name] = node_addr  # Already an IP
                     except ValueError:
                         nodes_to_resolve.append((node_name, node_addr))
 

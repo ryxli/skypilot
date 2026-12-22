@@ -526,10 +526,16 @@ class TestTerminateInstances:
             mock.call(_CLUSTER, signal='TERM', full=True),
         ]
 
-    def test_pre_batch_cleanup_runs_between_step_and_batch_term(
-            self, monkeypatch):
+    @pytest.mark.parametrize('job_state', ['RUNNING', 'SUSPENDED'])
+    def test_workload_drain_precedes_capture_and_job_signals(
+            self, monkeypatch, job_state):
+        TestDrainSlurmWorkloadSteps._patch_clock(monkeypatch)
         client = mock.MagicMock()
-        client.get_jobs_state_by_name.return_value = ['RUNNING']
+        client.get_jobs_state_by_name.return_value = [job_state]
+        client.query_jobs.return_value = ['123']
+        keeper = instance.slurm.JobStepInfo('123.0', 'sky-container-keeper')
+        workload = instance.slurm.JobStepInfo('123.2', 'sky-1')
+        client.list_job_steps.side_effect = [[keeper, workload], [keeper]]
         monkeypatch.setattr(instance, '_wait_for_job_states',
                             mock.MagicMock(return_value=True))
         events = []
@@ -539,6 +545,8 @@ class TestTerminateInstances:
             events.append((signal, full))
 
         client.cancel_jobs_by_name.side_effect = cancel
+        client.signal_job_step.side_effect = (lambda *args: events.append(
+            ('step', *args)))
 
         instance._cancel_slurm_job(
             client,
@@ -547,7 +555,51 @@ class TestTerminateInstances:
             pre_batch_cancel=lambda: events.append('cleanup'),
             pre_step_cancel=lambda: events.append('capture'))
 
-        assert events == ['capture', ('TERM', False), 'cleanup', ('TERM', True)]
+        assert events == [
+            ('step', '123', '123.2', 'TERM'),
+            'capture',
+            ('TERM', False),
+            'cleanup',
+            ('TERM', True),
+        ]
+        client.query_jobs.assert_called_once_with(_CLUSTER,
+                                                  ['running', 'suspended'])
+        client.signal_job_step.assert_called_once_with('123', '123.2', 'TERM')
+
+    def test_drain_timeout_still_cancels_allocation(self, mock_client,
+                                                    monkeypatch):
+        clock = TestDrainSlurmWorkloadSteps._patch_clock(monkeypatch)
+        mock_client.query_jobs.return_value = ['123']
+        mock_client.get_jobs_state_by_name.side_effect = _state_then_gone(
+            'RUNNING')
+        mock_client.list_job_steps.return_value = [
+            instance.slurm.JobStepInfo('123.0', 'sky-container-keeper'),
+            instance.slurm.JobStepInfo('123.2', 'sky-1'),
+        ]
+        capture = mock.MagicMock()
+        cleanup = mock.MagicMock()
+        warning = mock.MagicMock()
+        monkeypatch.setattr(instance.logger, 'warning', warning)
+
+        instance._cancel_slurm_job(mock_client,
+                                   _CLUSTER,
+                                   inside_slurm_cluster=False,
+                                   pre_batch_cancel=cleanup,
+                                   pre_step_cancel=capture)
+
+        assert clock.monotonic() == 3
+        assert mock_client.signal_job_step.call_args_list == [
+            mock.call('123', '123.2', 'TERM'),
+            mock.call('123', '123.2', 'KILL'),
+        ]
+        capture.assert_called_once()
+        cleanup.assert_called_once()
+        assert mock_client.cancel_jobs_by_name.call_args_list == [
+            mock.call(_CLUSTER, signal='TERM'),
+            mock.call(_CLUSTER, signal='TERM', full=True),
+        ]
+        assert 'proceeding with cancellation' in warning.call_args.args[0]
+        assert '123.2 (sky-1)' in warning.call_args.args[0]
 
     def test_cleanup_failure_still_cancels_allocation(self, mock_client,
                                                       monkeypatch):
@@ -569,6 +621,32 @@ class TestTerminateInstances:
         ]
         warning.assert_called_once()
         assert 'cleanup failed' in warning.call_args.args[0]
+
+    def test_exit_code_capture_failure_still_cancels_allocation(
+            self, monkeypatch):
+        # A broken runtime venv makes the capture srun exit 127; the
+        # allocation must still be cancelled instead of leaking.
+        client = mock.MagicMock()
+        client.get_jobs_state_by_name.return_value = ['RUNNING']
+        monkeypatch.setattr(instance, '_wait_for_job_states',
+                            mock.MagicMock(return_value=True))
+        capture = mock.MagicMock(side_effect=exceptions.CommandError(
+            127, 'srun', 'Failed to preserve the Slurm allocation exit code.',
+            None))
+        cleanup = mock.MagicMock()
+
+        instance._cancel_slurm_job(client,
+                                   _CLUSTER,
+                                   inside_slurm_cluster=False,
+                                   pre_batch_cancel=cleanup,
+                                   pre_step_cancel=capture)
+
+        capture.assert_called_once()
+        cleanup.assert_called_once()
+        assert client.cancel_jobs_by_name.call_args_list == [
+            mock.call(_CLUSTER, signal='TERM'),
+            mock.call(_CLUSTER, signal='TERM', full=True),
+        ]
 
     def test_graceful_wait_tolerates_transient_query_failure(self, mock_client):
         # One failed poll inside the wait must not fail the teardown.
@@ -723,7 +801,7 @@ class TestWaitForJobNodesPolling:
 
 
 class TestDrainSlurmWorkloadSteps:
-    """Tests the pre-snapshot Slurm step drain."""
+    """Tests the Slurm workload step drain."""
 
     @staticmethod
     def _patch_clock(monkeypatch):
@@ -1962,10 +2040,13 @@ class TestWaitForJobNodes:
 
 
 @pytest.mark.parametrize('rows,expected', [
-    ([], 0),
+    ([], 1),
+    ([('FAILED_DRIVER', None)], 1),
     ([('FAILED', '7')], 7),
     ([('FAILED', '0,7,0')], 7),
     ([('FAILED', '-15')], 143),
+    ([('FAILED', '143,3')], 3),
+    ([('FAILED', '-15,3')], 3),
     ([('FAILED_SETUP', None)], 1),
     ([('CANCELLED', None)], 1),
     ([('RUNNING', None)], 1),
@@ -1996,7 +2077,57 @@ def test_allocation_exit_code_before_job_database_exists(tmp_path):
         capture_output=True,
         text=True,
         check=True)
-    assert result.stdout.strip() == '0'
+    assert result.stdout.strip() == '1'
+
+
+@pytest.mark.parametrize('status,expected', [('SUCCEEDED', 0),
+                                             ('FAILED_DRIVER', 1),
+                                             ('FAILED', 23)])
+def test_batch_term_uses_keeper_database(tmp_path, status, expected,
+                                         monkeypatch):
+    keeper = tmp_path / 'keeper'
+    (keeper / '.sky').mkdir(parents=True)
+    with sqlite3.connect(keeper / '.sky/jobs.db') as conn:
+        conn.execute('CREATE TABLE jobs (job_id INTEGER PRIMARY KEY, '
+                     'status TEXT, exit_codes TEXT)')
+        conn.execute('INSERT INTO jobs VALUES (1, ?, ?)',
+                     (status, '23' if status == 'FAILED' else None))
+    script = instance.render_provision_script(
+        cluster_name_on_cloud='probe',
+        resources={
+            'cpus': 1,
+            'memory': 0
+        },
+        num_nodes=2,
+        partition='dev',
+        partition_info=instance.slurm.SlurmPartition('dev', False, 3600, None),
+        proctrack_type='cgroup',
+        remote_home_dir=str(tmp_path),
+        sky_base_dir=str(tmp_path),
+        skypilot_runtime_dir=str(tmp_path / 'batch'),
+        snapshot_dir=str(tmp_path / 'snapshot'))
+    # Model separate node-local filesystems. No jobs.db on the batch host.
+    monkeypatch.setenv('SLURM_JOB_ID', '123')
+    monkeypatch.setenv('SLURM_JOB_NUM_NODES', '2')
+    monkeypatch.setenv('SKY_RUNTIME_DIR', str(keeper))
+    client = mock.Mock()
+    client.get_jobs_state_by_name.return_value = ['RUNNING']
+    client.get_job_fields.return_value = {'BatchHost': 'batch'}
+
+    def batch_step(job_id, node, command):
+        assert (job_id, node) == ('123', 'batch')
+        command = command.replace(str(keeper), str(tmp_path / 'batch'))
+        return shlex.join(['bash', '-c', command])
+
+    monkeypatch.setattr(instance, '_srun_on_node', batch_step)
+    instance._cancel_slurm_job(client, 'probe', inside_slurm_cluster=True)
+    handler = script[script.index('terminate() {'):script.
+                     index('trap terminate TERM')]
+    result = subprocess.run(['bash', '-c', handler + 'terminate'],
+                            capture_output=True,
+                            text=True,
+                            check=False)
+    assert result.returncode == expected, result.stderr
 
 
 @pytest.mark.parametrize('cached', [False, True])
@@ -2053,7 +2184,7 @@ def test_allocation_exit_code_without_system_python(tmp_path, has_database):
                             capture_output=True,
                             text=True,
                             check=True)
-    assert result.stdout.strip() == '0'
+    assert result.stdout.strip() == ('0' if has_database else '1')
     assert result.stderr == ''
 
 

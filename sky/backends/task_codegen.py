@@ -76,6 +76,7 @@ class TaskCodeGen:
             # FIXME: This is a hack to make sure that the functions can be found
             # by ray.remote. This should be removed once we have a better way to
             # specify dependencies for ray.
+            inspect.getsource(log_lib._ExitBoundedPipe),  # pylint: disable=protected-access
             inspect.getsource(log_lib._ProcessingArgs),  # pylint: disable=protected-access
             inspect.getsource(log_lib._get_context),  # pylint: disable=protected-access
             inspect.getsource(log_lib._handle_io_stream),  # pylint: disable=protected-access
