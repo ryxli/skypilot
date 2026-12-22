@@ -145,13 +145,20 @@ def add_ray_env_vars(
     ...
 
 
+class SlurmLog(io.TextIOBase):
+    def __init__(self, target: str | int) -> None: ...
+    def write(self, line: str) -> int: ...
+    def close(self) -> None: ...
+
+
 def run_bash_command_with_log(bash_command: str,
                               log_path: str,
                               env_vars: Optional[Dict[str, str]] = ...,
                               stream_logs: bool = ...,
                               with_ray: bool = ...,
                               streaming_prefix: Optional[str] = ...,
-                              forward_sigterm: bool = ...) -> int:
+                              forward_sigterm: bool = ...,
+                              log_opener: typing.Callable[[str], io.TextIOBase] | None = ...) -> int:
     ...
 
 

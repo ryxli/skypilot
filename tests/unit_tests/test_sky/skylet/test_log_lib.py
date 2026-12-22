@@ -1,14 +1,56 @@
 """Unit tests for skylet log_lib."""
 
+import errno
 from io import StringIO
+import os
 import shlex
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import pytest
 
 from sky.skylet import log_lib
+
+
+@pytest.mark.parametrize('error', [errno.ENOSPC, errno.EDQUOT])
+def test_slurm_log_resumes_after_partial_write(tmp_path, error):
+    path = tmp_path / 'task.log'
+    with log_lib.SlurmLog(str(path)) as log:
+        with mock.patch.object(
+                os,
+                'write',
+                side_effect=[2,
+                             OSError(error, 'full'),
+                             OSError(error, 'full')]) as output:
+            log.write('progress\n')
+            log.write('more\n')
+            assert bytes(output.call_args_list[1].args[1]) == b'ogress\n'
+        log.write('resumed\n')
+    assert 'lost output from 2 writes' in path.read_text()
+    assert path.read_text().endswith('resumed\n')
+
+
+@pytest.mark.parametrize('error', [errno.ENOSPC, errno.EDQUOT])
+def test_slurm_log_deferred_write_failure(tmp_path, error):
+    close = os.close
+
+    def deferred_error(fd: int) -> None:
+        close(fd)
+        raise OSError(error, 'full')
+
+    with mock.patch.object(os, 'close', side_effect=deferred_error) as calls:
+        with log_lib.SlurmLog(str(tmp_path / 'task.log')) as log:
+            log.write('progress\n')
+        log.close()
+        calls.assert_called_once()
+
+
+def test_slurm_log_does_not_hide_unrelated_errors(tmp_path):
+    with log_lib.SlurmLog(str(tmp_path)) as log:
+        with pytest.raises(IsADirectoryError):
+            log.write('progress')
 
 
 class TestLogBuffer(unittest.TestCase):
