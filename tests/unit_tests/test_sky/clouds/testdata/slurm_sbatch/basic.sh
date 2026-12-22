@@ -59,7 +59,7 @@ terminate() {
     else
         task_exit=$(export SKY_RUNTIME_DIR=/tmp/test-cluster-no-container
 if [ ! -f /tmp/test-cluster-no-container/.sky/jobs.db ]; then
-    echo 0
+    echo 1
 else
 $([ -x /usr/bin/env ] && echo /usr/bin/env || type -P env 2>/dev/null || echo /usr/bin/env) -u PYTHONPATH $([ -s ${SKY_RUNTIME_DIR:-$HOME}/.sky/python_path ] && cat ${SKY_RUNTIME_DIR:-$HOME}/.sky/python_path 2> /dev/null || command -v python3) - /tmp/test-cluster-no-container/.sky/jobs.db <<'SKY_JOB_EXIT_CODE'
 import pathlib
@@ -67,13 +67,15 @@ import sqlite3
 import sys
 
 path = pathlib.Path(sys.argv[1])
-code = 0
+code = 1
 if path.exists():
     with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as conn:
         row = conn.execute(
             'SELECT status, exit_codes FROM jobs ORDER BY job_id DESC LIMIT 1'
         ).fetchone()
-    if row is not None and row[0] != 'SUCCEEDED':
+    if row is not None and row[0] == 'SUCCEEDED':
+        code = 0
+    elif row is not None:
         codes = [int(value) for value in (row[1] or '').split(',') if value]
         codes = [128 - value if value < 0 else value for value in codes]
         # A rank that failed on its own names the cause; its peers only
