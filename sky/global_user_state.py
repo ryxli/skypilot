@@ -4826,6 +4826,12 @@ def record_launch_milestone_for_cluster(cluster_name: str,
                                 1)).fetchone()
         if row is None:
             return
+        if milestone == LaunchMilestone.ADMITTED:
+            # A restored allocation may already be bound when this attempt
+            # starts. Only the wait within this attempt belongs to it.
+            requested = launch_phases.queue_wait_from(row)
+            if requested is not None:
+                timestamp = max(timestamp, requested)
         column = launch_attempt_table.c[milestone.value]
         result = session.execute(launch_attempt_table.update().where(
             sqlalchemy.and_(

@@ -301,6 +301,16 @@ def _pod_is_scheduled(pod) -> bool:
     return False
 
 
+def _pod_binding_time(pod, observed_at: float) -> float:
+    # A parked launch may resume long after binding. Conversely, nodeName
+    # can appear before the condition, so do not wait for another poll.
+    for condition in pod.status.conditions or []:
+        if (condition.type == 'PodScheduled' and condition.status == 'True' and
+                condition.last_transition_time is not None):
+            return min(observed_at, condition.last_transition_time.timestamp())
+    return observed_at
+
+
 def _get_pvc_name(cluster_name: str, volume_name: str) -> str:
     return f'{cluster_name}-{volume_name}'
 
@@ -1219,13 +1229,16 @@ def _count_transport_error(e: Exception, first_error_time: Optional[float],
     return first_error_time
 
 
-def _wait_for_pods_to_schedule(namespace,
-                               context,
-                               new_nodes,
-                               timeout: int,
-                               cluster_name: str,
-                               create_pods_start: datetime.datetime,
-                               admission_timeout: Optional[int] = None):
+def _wait_for_pods_to_schedule(
+        namespace,
+        context,
+        new_nodes,
+        timeout: int,
+        cluster_name: str,
+        create_pods_start: datetime.datetime,
+        admission_timeout: Optional[int] = None,
+        scheduling_callback: Optional[kai.SchedulingCallback] = None,
+        kai_queue: Optional[str] = None):
     """Wait for all pods to be scheduled.
 
     Wait for all pods including jump pod to be scheduled, and if it
@@ -1242,6 +1255,9 @@ def _wait_for_pods_to_schedule(namespace,
     if not new_nodes:
         return
     expected_pod_names = {node.metadata.name for node in new_nodes}
+    if kai_queue is not None:
+        global_user_state.record_launch_queue_for_cluster(
+            cluster_name, kai_queue)
     # Where each expected pod's own event history starts, for explaining one
     # that goes away.
     events_since = _pod_events_since(new_nodes, create_pods_start)
@@ -1444,6 +1460,10 @@ def _wait_for_pods_to_schedule(namespace,
                     LAUNCH_PROGRESS,
                     nop_if_duplicate=True,
                 )
+            if scheduling_callback is not None and not any(
+                    _pod_pvc_names(pod) for pod in pods):
+                scheduling_callback(context, namespace, cluster_name_on_cloud,
+                                    cluster_name)
             last_gated_pod_names = gated_pod_names
             # Keep calling the per-poll spinner update while gated, as the
             # ungated loop below does. The message set above is written
@@ -1487,6 +1507,13 @@ def _wait_for_pods_to_schedule(namespace,
         ]
 
         if not unscheduled_pods:
+            if kai_queue is not None:
+                admitted = max(
+                    _pod_binding_time(pods_by_name[name], now)
+                    for name in expected_pod_names)
+                global_user_state.record_launch_milestone_for_cluster(
+                    cluster_name, global_user_state.LaunchMilestone.ADMITTED,
+                    admitted)
             return
 
         # Check if cluster is autoscaling and update spinner message.
@@ -1583,6 +1610,11 @@ def _wait_for_pods_to_schedule(namespace,
                     namespace=namespace,
                     cluster_name_on_cloud=cluster_name_on_cloud,
                     cluster_name=cluster_name)
+
+        if scheduling_callback is not None and not any(
+                _pod_pvc_names(pod) for pod in unscheduled_pods):
+            scheduling_callback(context, namespace, cluster_name_on_cloud,
+                                cluster_name)
 
         iteration += 1
         time.sleep(1)
@@ -2160,6 +2192,11 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
         if not common_utils.is_in_request_context():
             # No scheduler to hand the pause to (e.g. a client, or an
             # in-process launch): blocking here is the only option.
+            return
+        # Resuming calls _create_pods, which deletes failed pods before the
+        # gang launcher can inspect the failed rank or exclude its node.
+        if len(new_pods) > 1 and kai.POD_GROUP_ANNOTATION in (
+                new_pods[0].metadata.annotations or {}):
             return
         server_env = clean_env_module.get_clean_server_env()
         if (server_env is None or
@@ -2995,7 +3032,8 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
     pod_spec['metadata'].setdefault('annotations', {}).update({
         'skypilot-cluster-name': cluster_name,
     })
-    if kai.uses_kai(provider_config):
+    uses_kai = kai.uses_kai(provider_config)
+    if uses_kai:
         # Created before the pods so KAI schedules them as one gang.
         kai.ensure_pod_group(context, namespace, cluster_name_on_cloud,
                              provider_config, config.node_config, config.count)
@@ -3459,8 +3497,10 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
         provision_timeout,
         cluster_name,
         create_pods_start,
-        admission_timeout=provider_config.get('queue_admission_timeout'))
-    if kai.uses_kai(provider_config):
+        admission_timeout=provider_config.get('queue_admission_timeout'),
+        kai_queue=provider_config.get('kai_queue'),
+        scheduling_callback=kai.queued_launch_check() if uses_kai else None)
+    if uses_kai:
         # A no-op for a new cluster. A resize adds pods to a running gang, and
         # a higher minMember before they are bound lets KAI evict the gang.
         kai.set_gang_size(context, namespace, cluster_name_on_cloud,

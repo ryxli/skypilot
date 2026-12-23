@@ -505,7 +505,7 @@ def test_validation_error_without_kind():
 
 @pytest.mark.parametrize('kai_queue', ['team-queue', None])
 def test_create_pods_gangs_a_kai_cluster_only(monkeypatch, kai_queue):
-    """A KAI cluster gets its PodGroup, sized once its pods are scheduled."""
+    """A KAI cluster gets a PodGroup, the KAI check, then its gang size."""
     cluster_on_cloud = 'test-cluster-kai'
     head_name = f'{cluster_on_cloud}-head'
     existing = {head_name: _fake_pod(head_name)}
@@ -513,10 +513,13 @@ def test_create_pods_gangs_a_kai_cluster_only(monkeypatch, kai_queue):
     monkeypatch.setattr(subprocess_utils, 'run_in_parallel',
                         lambda fn, items, *a, **k: [fn(i) for i in items])
     calls = []
+    checker = object()
     monkeypatch.setattr(kai, 'ensure_pod_group', lambda *args: calls.append(
         ('gang',) + args))
-    monkeypatch.setattr(instance, '_wait_for_pods_to_schedule',
-                        lambda *a, **k: calls.append(('wait',)))
+    monkeypatch.setattr(kai, 'queued_launch_check', lambda: checker)
+    monkeypatch.setattr(
+        instance, '_wait_for_pods_to_schedule', lambda *a, **k: calls.append(
+            ('wait', k.get('scheduling_callback'))))
     monkeypatch.setattr(kai, 'set_gang_size', lambda *args: calls.append(
         ('size',) + args))
     config = _make_provision_config(count=1)
@@ -526,12 +529,12 @@ def test_create_pods_gangs_a_kai_cluster_only(monkeypatch, kai_queue):
     instance._create_pods('us', cluster_on_cloud, cluster_on_cloud, config)
 
     if kai_queue is None:
-        assert calls == [('wait',)]
+        assert calls == [('wait', None)]
     else:
         assert calls == [
             ('gang', 'ctx', 'ns', cluster_on_cloud, config.provider_config,
              config.node_config, 1),
-            ('wait',),
+            ('wait', checker),
             ('size', 'ctx', 'ns', cluster_on_cloud, 1),
         ]
 
@@ -2815,6 +2818,38 @@ class TestWaitForPodsToScheduleBoundPod:
             'A bound pod (scheduler placed it) must not trigger the '
             'out-of-resources error path even though the kubelet has not '
             'populated container_statuses yet.')
+
+    @pytest.mark.parametrize('has_timestamp', [True, False])
+    def test_kai_admission_uses_last_binding(self, monkeypatch, has_timestamp):
+        pods = [
+            self._make_bound_pending_pod(name,
+                                         'cluster',
+                                         pod_scheduled_condition=True)
+            for name in ('worker', 'head')
+        ]
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for pod, age in zip(pods, (15, 30)):
+            pod.status.conditions[0].last_transition_time = (
+                now - datetime.timedelta(seconds=age))
+        if not has_timestamp:
+            pods[0].status.conditions[0].last_transition_time = None
+        monkeypatch.setattr(instance.time, 'time', now.timestamp)
+        self._wire_common_mocks(monkeypatch, pods[0])
+        kubernetes.core_api().list_namespaced_pod.return_value.items = pods
+        state = instance.global_user_state
+        with mock.patch.object(state, 'record_launch_queue_for_cluster') as queue, \
+             mock.patch.object(state, 'record_launch_milestone_for_cluster') as stamp:
+            instance._wait_for_pods_to_schedule('ns',
+                                                'ctx',
+                                                pods,
+                                                30,
+                                                'cn',
+                                                now,
+                                                kai_queue='team')
+        queue.assert_called_once_with('cn', 'team')
+        expected = now.timestamp() - 15 if has_timestamp else now.timestamp()
+        stamp.assert_called_once_with('cn', state.LaunchMilestone.ADMITTED,
+                                      expected)
 
     def test_unbound_pending_pod_times_out_and_raises(self, monkeypatch):
         """A genuinely unschedulable pod (no node_name, no PodScheduled=True)
@@ -8217,6 +8252,7 @@ class TestSlowPodStartupPark:
                   pending_reasons,
                   clock_step=61.0,
                   healthy_after=None,
+                  kai_gang=False,
                   in_request_context=True,
                   request_kubeconfig=None,
                   server_env=_SERVER_ENV_WITHOUT_KUBECONFIG,
@@ -8228,6 +8264,12 @@ class TestSlowPodStartupPark:
         """
         pending_pod = _make_startup_pod()
         healthy_pod = _make_startup_pod(phase='Running', running=True)
+        peers = []
+        if kai_gang:
+            peers.append(
+                _make_startup_pod(name='pod-1', phase='Running', running=True))
+            for pod in [pending_pod, healthy_pod, *peers]:
+                pod.metadata.annotations = {'pod-group-name': 'cn-on-cloud'}
         iteration = {'n': -1}
 
         if core_api is None:
@@ -8236,8 +8278,8 @@ class TestSlowPodStartupPark:
         def _list_pods(*args, **kwargs):
             iteration['n'] += 1
             if healthy_after is not None and iteration['n'] >= healthy_after:
-                return mock.MagicMock(items=[healthy_pod])
-            return mock.MagicMock(items=[pending_pod])
+                return mock.MagicMock(items=[healthy_pod, *peers])
+            return mock.MagicMock(items=[pending_pod, *peers])
 
         core_api.list_namespaced_pod.side_effect = _list_pods
         monkeypatch.setattr('sky.adaptors.kubernetes.core_api',
@@ -8280,7 +8322,14 @@ class TestSlowPodStartupPark:
         instance._wait_for_pods_to_run(namespace='ns',
                                        context='ctx',
                                        cluster_name='cn',
-                                       new_pods=[pending_pod])
+                                       new_pods=[pending_pod, *peers])
+
+    def test_bound_kai_gang_keeps_its_launch_during_slow_start(
+            self, monkeypatch):
+        self._run_wait(monkeypatch,
+                       pending_reasons=['Pulling'],
+                       kai_gang=True,
+                       healthy_after=3)
 
     @pytest.mark.parametrize('reason', [
         'Pulling', 'container creation', 'Provisioning', 'WaitForFirstConsumer'
