@@ -1685,3 +1685,57 @@ class TestTransientStatusCheckWindow:
                 'the configured retry budget was not honored')
             window.next_backoff()
             assert window.exhausted
+
+
+@pytest.mark.parametrize('change,expected', [('unchanged', True),
+                                             ('rebound', False),
+                                             ('unmanaged', False),
+                                             ('claimed', False),
+                                             ('busy', False)])
+def test_reclaim_only_verified_managed_generation(change, expected):
+    state = utils.managed_job_state
+    name = 'train-1'
+    handle = mock.Mock(spec=utils.cloud_vm_ray_backend.CloudVmRayResourceHandle)
+    backend = mock.Mock(spec=utils.cloud_vm_ray_backend.CloudVmRayBackend)
+    original = dict(name=name,
+                    cluster_hash='original',
+                    is_managed=True,
+                    handle=handle,
+                    workspace='default')
+    current = dict(original,
+                   cluster_hash='new' if change == 'rebound' else 'original',
+                   is_managed=change != 'unmanaged')
+    done = dict(schedule_state=state.ManagedJobScheduleState.DONE,
+                status=state.ManagedJobStatus.FAILED_CONTROLLER,
+                pool=None,
+                job_name='train')
+    latest = dict(
+        done,
+        status=state.ManagedJobStatus.RUNNING) if change == 'claimed' else done
+    with contextlib.ExitStack() as stack:
+
+        def patch(obj, key, **kw):
+            return stack.enter_context(mock.patch.object(obj, key, **kw))
+
+        patch(utils.global_user_state, 'get_clusters', return_value=[original])
+        patch(utils.global_user_state,
+              'get_cluster_from_name',
+              return_value=current)
+        patch(state, 'get_managed_job_tasks', side_effect=[[done], [latest]])
+        lock = patch(utils.locks, 'get_lock').return_value
+        if change == 'busy':
+            lock.acquire.side_effect = utils.locks.LockTimeout('occupied')
+        patch(utils.backend_utils, 'check_owner_identity')
+        patch(utils.backend_utils,
+              'get_backend_from_handle',
+              return_value=backend)
+        stack.enter_context(mock.patch('sky.core._maybe_run_down_hooks'))
+        patch(utils.skypilot_config,
+              'local_active_workspace_ctx',
+              return_value=contextlib.nullcontext())
+        utils.reclaim_leaked_job_clusters()
+        if expected:
+            backend.teardown_no_lock.assert_called_once_with(
+                handle, terminate=True, cancel_pending_requests=False)
+        else:
+            backend.teardown_no_lock.assert_not_called()
