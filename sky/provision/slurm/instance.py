@@ -1571,9 +1571,7 @@ def _resolve_skypilot_runtime_dir(client: 'slurm.SlurmClient',
                                                          keys=('tmpdir',),
                                                          default_value=None)
     if tmpdir is not None:
-        # Resolve shell variables (e.g. $USER) in tmpdir using the remote
-        # host's environment.
-        tmpdir = slurm_utils.expand_path_vars(tmpdir, client.get_env())
+        tmpdir = slurm_utils.expand_remote_path(tmpdir, client)
         logger.debug(f'Resolved tmpdir: {tmpdir}')
     return _skypilot_runtime_dir(tmpdir, cluster_name_on_cloud)
 

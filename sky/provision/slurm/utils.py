@@ -88,6 +88,18 @@ def expand_path_vars(path: str, env: Dict[str, str]) -> str:
     return _VAR_PATTERN.sub(_repl, path)
 
 
+def expand_remote_path(path: str, client: 'slurm.SlurmClient') -> str:
+    """Resolve submit-user paths without fetching the login environment."""
+    if '$' not in path:
+        return path
+    user = client.slurm_user
+    if user is not None:
+        expanded = expand_path_vars(path, {'USER': user, 'LOGNAME': user})
+        if '$' not in expanded:
+            return expanded
+    return expand_path_vars(path, client.get_env())
+
+
 def resolve_sky_base_dir(cluster: str, client: 'slurm.SlurmClient') -> str:
     """Resolve the absolute shared directory used for Slurm cluster state."""
     workdir = skypilot_config.get_effective_region_config(cloud='slurm',
@@ -95,7 +107,7 @@ def resolve_sky_base_dir(cluster: str, client: 'slurm.SlurmClient') -> str:
                                                           keys=('workdir',),
                                                           default_value=None)
     if workdir is not None:
-        workdir = expand_path_vars(workdir, client.get_env())
+        workdir = expand_remote_path(workdir, client)
         if not os.path.isabs(workdir):
             raise RuntimeError('Resolved Slurm workdir must be absolute, got '
                                f'{workdir!r}.')

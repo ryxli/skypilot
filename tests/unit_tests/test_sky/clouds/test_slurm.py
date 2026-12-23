@@ -3460,11 +3460,28 @@ class TestExpandPathVars:
 class TestResolveSkyBaseDir:
     """Tests initial Slurm cluster state directory resolution."""
 
+    @pytest.mark.parametrize('path', ['/fsx/$USER', '/fsx/${LOGNAME}'])
+    def test_submit_user_path_needs_no_login(self, monkeypatch, path):
+        client = slurm.SlurmClient('host', 22, 'login', slurm_user='alice')
+        monkeypatch.setattr(slurm_utils.skypilot_config,
+                            'get_effective_region_config', lambda **_: path)
+        with mock.patch.object(client, 'get_env', return_value={}) as get_env:
+            assert slurm_utils.resolve_sky_base_dir('cluster',
+                                                    client) == '/fsx/alice'
+        get_env.assert_not_called()
+
+    def test_custom_path_uses_remote_vars(self):
+        client = mock.MagicMock(spec=slurm.SlurmClient, slurm_user='alice')
+        client.get_env.return_value = {'SCRATCH': '/fsx', 'USER': 'alice'}
+        assert slurm_utils.expand_remote_path('$SCRATCH/$USER',
+                                              client) == '/fsx/alice'
+
     @patch('sky.provision.slurm.utils.skypilot_config.'
            'get_effective_region_config',
            return_value='/fsx/$USER')
     def test_resolves_configured_workdir(self, mock_get_config):
         client = mock.MagicMock(spec=slurm.SlurmClient)
+        client.slurm_user = None
         client.get_env.return_value = {'USER': 'alice'}
 
         result = slurm_utils.resolve_sky_base_dir('my-cluster', client)
