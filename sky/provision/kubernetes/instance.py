@@ -2135,6 +2135,11 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
             # No scheduler to hand the pause to (e.g. a client, or an
             # in-process launch): blocking here is the only option.
             return
+        # Resuming calls _create_pods, which deletes failed pods before the
+        # gang launcher can inspect the failed rank or exclude its node.
+        if len(new_pods) > 1 and kai.POD_GROUP_ANNOTATION in (
+                new_pods[0].metadata.annotations or {}):
+            return
         server_env = clean_env_module.get_clean_server_env()
         if (server_env is None or
                 os.environ.get('KUBECONFIG') != server_env.get('KUBECONFIG')):

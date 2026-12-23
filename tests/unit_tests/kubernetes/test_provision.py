@@ -8165,6 +8165,7 @@ class TestSlowPodStartupPark:
                   pending_reasons,
                   clock_step=61.0,
                   healthy_after=None,
+                  kai_gang=False,
                   in_request_context=True,
                   request_kubeconfig=None,
                   server_env=_SERVER_ENV_WITHOUT_KUBECONFIG):
@@ -8175,6 +8176,12 @@ class TestSlowPodStartupPark:
         """
         pending_pod = _make_startup_pod()
         healthy_pod = _make_startup_pod(phase='Running', running=True)
+        peers = []
+        if kai_gang:
+            peers.append(
+                _make_startup_pod(name='pod-1', phase='Running', running=True))
+            for pod in [pending_pod, healthy_pod, *peers]:
+                pod.metadata.annotations = {'pod-group-name': 'cn-on-cloud'}
         iteration = {'n': -1}
 
         core_api = mock.MagicMock()
@@ -8182,8 +8189,8 @@ class TestSlowPodStartupPark:
         def _list_pods(*args, **kwargs):
             iteration['n'] += 1
             if healthy_after is not None and iteration['n'] >= healthy_after:
-                return mock.MagicMock(items=[healthy_pod])
-            return mock.MagicMock(items=[pending_pod])
+                return mock.MagicMock(items=[healthy_pod, *peers])
+            return mock.MagicMock(items=[pending_pod, *peers])
 
         core_api.list_namespaced_pod.side_effect = _list_pods
         monkeypatch.setattr('sky.adaptors.kubernetes.core_api',
@@ -8224,7 +8231,14 @@ class TestSlowPodStartupPark:
         instance._wait_for_pods_to_run(namespace='ns',
                                        context='ctx',
                                        cluster_name='cn',
-                                       new_pods=[pending_pod])
+                                       new_pods=[pending_pod, *peers])
+
+    def test_bound_kai_gang_keeps_its_launch_during_slow_start(
+            self, monkeypatch):
+        self._run_wait(monkeypatch,
+                       pending_reasons=['Pulling'],
+                       kai_gang=True,
+                       healthy_after=3)
 
     @pytest.mark.parametrize('reason', [
         'Pulling', 'container creation', 'Provisioning', 'WaitForFirstConsumer'
