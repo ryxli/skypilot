@@ -305,6 +305,8 @@ if [ -d "$TARGET_DIR" ]; then
                 NEED_CLONE=false
             else
                 log "Repository remote URL matches exactly, fetching updates"
+                # The token in the existing remote may have expired.
+                git remote set-url origin "$CLONE_URL"
                 NEED_CLONE=false
             fi
         else
